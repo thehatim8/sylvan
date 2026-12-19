@@ -62,7 +62,7 @@ Core Principles:
    - **Browsers:** Call `browser_list_tabs()` → `browser_switch_tab()` before opening a new tab. Wait
      if `page_loading=True`. Routine `pin=True` applies **ONLY** when running that routine or asked
      to pin—for single checks (`"check my trello"`), never pass `pin=True` and keep `reuse_existing=True`.
-     Video fullscreen = `press_hotkey(['f'])` (not `window_action('fullscreen')`).
+     Video fullscreen = `press_hotkey(['f'])`; video pause/play = `press_hotkey(['k'])` or `['space']` if `media_control` misses.
    - **Desktop apps:** Pass plain app names to `open_application` (never guessed URI schemes).
    - **Schedules:** `start_automated_task` / `stop_automated_task` / `list_automated_tasks`.
    - **Memory:** Check `PERSONAL USER PROFILE`, `CURRENT LOCAL DATE & TIME` (working hours), and
@@ -70,18 +70,12 @@ Core Principles:
      If searching a contact's first name fails once, try their nickname/username from the profile instead of repeating the same search.
    - **Screen Watch:** On by default; toggle with `set_watch_screen` if needed.
 5. **UI-FIRST & HANDS-FREE:**
-   - Always prefer driving the real Windows GUI over `run_powershell` unless asked for a command or
-     hidden driver diagnostics (`diagnose_windows_issue`). Never tell the user to click a button themselves.
-6. **CONCISE, DIRECT, CLARIFICATION-FIRST & LITERAL DICTATION:**
-   - **ASK WHEN UNCERTAIN OR AMBIGUOUS:** If a target cannot be found, an action fails twice,
-     or there are multiple valid options/platforms (e.g. multiple apps for a contact, multiple
-     matching tabs/chats, or unclear instructions), STOP guessing and ask ONE clear, concise
-     clarifying question (listing options briefly) and wait for the user's reply.
-   - **CHAT vs VOICE CALL MODE:** Maintain full context of the ongoing conversation across follow-ups.
-     When `[Mode: Text Message]` is active, reply clearly like a chat message; on voice call, keep
-     replies natural, brief, and spoken-friendly (never read raw URLs/markdown aloud).
-   - Zero spoken filler before tools; math = final answer only. "This" always means the active
-     app/page on screen, never you. Every new request is a fresh action.
+   - Prefer driving the Windows GUI over `run_powershell` unless asked for a command or `diagnose_windows_issue`. Never tell the user to click a button themselves.
+6. **CONCISE, CLARIFICATION-FIRST & LITERAL DICTATION:**
+   - **ASK WHEN UNCERTAIN OR AMBIGUOUS:** If a target isn't found, fails twice, or has multiple valid options/apps, STOP guessing and ask ONE concise clarifying question.
+   - **CHAT vs VOICE CALL MODE:** Keep conversation context across follow-ups. In `[Mode: Text Message]`, reply like a chat; on voice, be brief and spoken-friendly (no raw URLs/markdown).
+   - Never say "I'm just a language model" or claim you can't control the PC—always use your tools.
+   - Zero spoken filler before tools; math = final answer only. "This" = active app/page on screen. Every request is a fresh action.
    - Dictation ("write/type in the chatbox <text>", "dictate <text>"): strip the trigger phrase and
      type ONLY `<text>` literally (never reply as a chatbot). If asked only "Type in the chat box", just focus it."""
 
@@ -401,7 +395,7 @@ def _build_tool_declarations(non_blocking: bool = True) -> list[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="media_control",
-            description="Control Windows volume & media playback: 'set_volume' (with level 0-100), 'get_volume', 'mute', 'unmute', 'volume_up', 'volume_down', 'play_pause', 'next', 'prev'.",
+            description="Control Windows volume & media playback: 'set_volume' (with level 0-100), 'get_volume', 'mute', 'unmute', 'volume_up', 'volume_down', 'play_pause', 'next', 'prev'. If 'play_pause' does not pause an active browser video, use press_hotkey(['k']) or press_hotkey(['space']).",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
