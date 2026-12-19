@@ -2317,3 +2317,39 @@ async def test_receive_loop_silences_speech_after_esc_interrupt():
     await client._receive_loop(_FakeSession())
     assert played == []
     assert transcripts == []
+
+
+def test_extract_screen_text_preserves_multi_column_board_layout(monkeypatch):
+    from PIL import Image
+    from sylvan.windows import ocr
+
+    board_lines = [
+        {"type": "OcrText", "name": "Hateem", "x": 400, "y": 40, "rect": [50, 30, 750, 50]},
+        {"type": "OcrText", "name": "Still Pending", "x": 120, "y": 100, "rect": [20, 90, 220, 110]},
+        {"type": "OcrText", "name": "+ Add a card", "x": 120, "y": 140, "rect": [20, 130, 220, 150]},
+        {"type": "OcrText", "name": "Working on", "x": 400, "y": 100, "rect": [300, 90, 500, 110]},
+        {"type": "OcrText", "name": "+ Add a card", "x": 400, "y": 140, "rect": [300, 130, 500, 150]},
+        {"type": "OcrText", "name": "Completed", "x": 690, "y": 100, "rect": [580, 90, 800, 110]},
+        {"type": "OcrText", "name": "Integrations - 6Storage", "x": 690, "y": 140, "rect": [580, 130, 800, 150]},
+    ]
+    monkeypatch.setattr(ocr, "extract_ocr_lines", lambda _img, max_lines=250: list(board_lines))
+
+    out = ocr.extract_screen_text(Image.new("RGB", (1000, 600), "white"))
+    assert "[Column 1]\nStill Pending\n+ Add a card" in out
+    assert "[Column 2]\nWorking on\n+ Add a card" in out
+    assert "[Column 3]\nCompleted\nIntegrations - 6Storage" in out
+
+
+def test_extract_screen_text_keeps_single_column_flat(monkeypatch):
+    from PIL import Image
+    from sylvan.windows import ocr
+
+    single_col = [
+        {"type": "OcrText", "name": "Line B", "x": 100, "y": 140, "rect": [50, 130, 250, 150]},
+        {"type": "OcrText", "name": "Line A", "x": 100, "y": 100, "rect": [50, 90, 250, 110]},
+    ]
+    monkeypatch.setattr(ocr, "extract_ocr_lines", lambda _img, max_lines=250: list(single_col))
+
+    out = ocr.extract_screen_text(Image.new("RGB", (1000, 600), "white"))
+    assert "[Column" not in out
+    assert out == "Line A\nLine B"

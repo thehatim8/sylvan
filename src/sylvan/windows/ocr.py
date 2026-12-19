@@ -108,13 +108,72 @@ def extract_ocr_lines(image: Image.Image, max_lines: int = 120) -> list[dict[str
 
 
 def extract_screen_text(image: Image.Image, max_chars: int = 4500) -> str:
-    """Extract all visible text on screen in top-to-bottom reading order (supports dark-mode apps)."""
+    """Extract visible text in reading order, preserving column boundaries on multi-column layouts."""
     lines = extract_ocr_lines(image, max_lines=250)
     if not lines:
         return ""
-    # Sort in reading order (bucket y by 12px rows, then left-to-right x)
-    lines.sort(key=lambda it: (it["y"] // 12, it["x"]))
-    joined = "\n".join(it["name"] for it in lines if it.get("name"))
+
+    def _x_bounds(it: dict[str, Any]) -> tuple[int, int]:
+        rect = it.get("rect")
+        if isinstance(rect, (list, tuple)) and len(rect) >= 4:
+            return int(rect[0]), int(rect[2])
+        cx = int(it.get("x", 0))
+        return cx, cx
+
+    img_w = getattr(image, "width", 0) or max((_x_bounds(it)[1] for it in lines), default=0)
+    wide_lines: list[dict[str, Any]] = []
+    narrow_lines: list[tuple[int, int, dict[str, Any]]] = []
+    for it in lines:
+        if not it.get("name"):
+            continue
+        x1, x2 = _x_bounds(it)
+        if img_w > 0 and (x2 - x1) > img_w * 0.45:
+            wide_lines.append(it)
+        else:
+            narrow_lines.append((x1, x2, it))
+
+    narrow_lines.sort(key=lambda item: (item[0], item[2].get("y", 0)))
+    clusters: list[list[Any]] = []
+    for x1, x2, it in narrow_lines:
+        if clusters and x1 <= clusters[-1][1] + 4:
+            clusters[-1][1] = max(clusters[-1][1], x2)
+            clusters[-1][2].append(it)
+        else:
+            clusters.append([x1, x2, [it]])
+
+    substantial = [c for c in clusters if len(c[2]) >= 2]
+    if len(substantial) >= 2:
+        # Attach isolated 1-line fragments to the nearest substantial column if within 30px
+        for c in clusters:
+            if len(c[2]) < 2:
+                cx1, cx2, citems = c
+                best = min(
+                    substantial,
+                    key=lambda sc: min(abs(cx1 - sc[1]), abs(sc[0] - cx2), abs((cx1 + cx2) - (sc[0] + sc[1])) // 2),
+                )
+                dist = max(0, cx1 - best[1], best[0] - cx2)
+                if dist <= 30:
+                    best[0] = min(best[0], cx1)
+                    best[1] = max(best[1], cx2)
+                    best[2].extend(citems)
+                else:
+                    wide_lines.extend(citems)
+
+        substantial.sort(key=lambda sc: sc[0])
+        sections: list[str] = []
+        if wide_lines:
+            wide_lines.sort(key=lambda it: (it["y"] // 12, it["x"]))
+            sections.append("\n".join(it["name"] for it in wide_lines))
+        for idx, (_x1, _x2, items) in enumerate(substantial, start=1):
+            items.sort(key=lambda it: (it["y"] // 12, it["x"]))
+            col_text = "\n".join(it["name"] for it in items)
+            sections.append(f"[Column {idx}]\n{col_text}")
+        return "\n\n".join(sections)[:max_chars]
+
+    # Single-column layout: preserve simple top-to-bottom reading order
+    all_items = [it for it in lines if it.get("name")]
+    all_items.sort(key=lambda it: (it["y"] // 12, it["x"]))
+    joined = "\n".join(it["name"] for it in all_items)
     return joined[:max_chars]
 
 
