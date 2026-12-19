@@ -12,3 +12,6 @@ logs/
 data/
 
 *.spec
+worker/node_modules/
+worker/.wrangler/
+worker/worker-configuration.d.ts

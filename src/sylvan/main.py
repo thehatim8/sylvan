@@ -275,8 +275,8 @@ class SylvanApp:
             self.live.stop()
             return
 
-        if not self.config.api_key or self.config.api_key == "your_api_key_here":
-            self.hud.set_transcript("System", "Set GEMINI_API_KEY in d:\\Coding\\Sylvan\\.env first.")
+        if not self.config.has_auth() or (not self.config.proxy_url and self.config.api_key == "your_api_key_here"):
+            self.hud.set_transcript("System", "Set GEMINI_API_KEY or SYLVAN_PROXY_URL in .env first.")
             return
 
         self._session_task = asyncio.create_task(self._run_session())

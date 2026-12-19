@@ -1822,3 +1822,19 @@ def test_multi_key_config_and_rotation(monkeypatch):
     assert client._current_api_key() == "key-gamma"
     assert client._rotate_api_key("429 RESOURCE_EXHAUSTED") is True
     assert client._current_api_key() == "key-alpha"
+
+
+def test_proxy_config_has_auth_and_build_genai_client():
+    cfg_empty = SylvanConfig(api_key="", api_keys=(), proxy_url="", proxy_token="")
+    assert cfg_empty.has_auth() is False
+
+    cfg_proxy = SylvanConfig(
+        api_key="",
+        api_keys=(),
+        proxy_url="https://sylvan-proxy.example.workers.dev/",
+        proxy_token="tok-123",
+    )
+    assert cfg_proxy.has_auth() is True
+    client = cfg_proxy.build_genai_client()
+    assert client._api_client._http_options.base_url == "https://sylvan-proxy.example.workers.dev/"
+    assert client._api_client._http_options.headers["X-Sylvan-Token"] == "tok-123"

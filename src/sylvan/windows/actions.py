@@ -702,10 +702,14 @@ class WindowsActions:
             await self.get_screen_and_ui(include_screenshot=False)
             elem = self.registry.find_by_text(text_query, prefer_content_y=content_y)
         if elem is None:
-            visual_enabled = self.genai_client is not None or (
-                bool(self.config.api_key)
-                and self.config.api_key != "dummy"
-                and not os.getenv("PYTEST_CURRENT_TEST")
+            visual_enabled = (
+                self.genai_client is not None
+                or bool(self.config.proxy_url)
+                or (
+                    bool(self.config.api_key)
+                    and self.config.api_key != "dummy"
+                    and not os.getenv("PYTEST_CURRENT_TEST")
+                )
             )
             if visual_enabled:
                 return await self.click_visual(target=text_query, button=button, clicks=clicks)
@@ -1108,12 +1112,15 @@ class WindowsActions:
         screen_rect = await asyncio.to_thread(get_primary_screen_rect)
         keys = getattr(self.config, "api_keys", ()) or ()
         primary_key = keys[0] if keys else self.config.api_key
+        active_client = self.genai_client
+        if active_client is None and self.config.proxy_url:
+            active_client = self.config.build_genai_client()
         res = await locate_visual_target(
             image=raw_img,
             target=target,
             api_key=primary_key,
             model_id=self.config.reasoning_model_id,
-            client=self.genai_client,
+            client=active_client,
             screen_rect=screen_rect,
         )
         if res.get("status") != "ok" and len(keys) > 1:

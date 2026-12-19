@@ -58,6 +58,8 @@ class SylvanConfig:
     api_key: str = field(
         default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip() or ((_load_api_keys() or ("",))[0])
     )
+    proxy_url: str = field(default_factory=lambda: os.getenv("SYLVAN_PROXY_URL", "").strip().rstrip("/"))
+    proxy_token: str = field(default_factory=lambda: os.getenv("SYLVAN_PROXY_TOKEN", "").strip())
     model_id: str = field(default_factory=lambda: os.getenv("SYLVAN_MODEL", "gemini-4-live").strip())
     voice_name: str = field(default_factory=lambda: os.getenv("SYLVAN_VOICE", "Puck").strip())
     thinking_level: str = field(default_factory=lambda: os.getenv("SYLVAN_THINKING_LEVEL", "DYNAMIC").strip().upper())
@@ -96,6 +98,29 @@ class SylvanConfig:
         "windows security",
         "credential",
     )
+
+    def has_auth(self) -> bool:
+        """Return True if either a proxy URL or at least one Gemini API key is configured."""
+        return bool(self.proxy_url or self.api_key or self.api_keys)
+
+    def build_genai_client(self, api_key_override: str = ""):
+        """Construct a google.genai.Client routed through SYLVAN_PROXY_URL or direct API key."""
+        from google import genai
+
+        if self.proxy_url and not api_key_override:
+            headers = {"X-Sylvan-Token": self.proxy_token} if self.proxy_token else {}
+            return genai.Client(
+                api_key="sylvan-proxy",
+                http_options={
+                    "base_url": self.proxy_url,
+                    "api_version": "v1beta",
+                    "headers": headers,
+                },
+            )
+        return genai.Client(
+            api_key=api_key_override or self.api_key,
+            http_options={"api_version": "v1beta"},
+        )
 
 
 def load_config() -> SylvanConfig:

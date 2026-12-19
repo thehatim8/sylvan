@@ -1,6 +1,12 @@
+﻿param(
+    [string]$Version = "1.0.1",
+    [string]$ProxyUrl = $env:SYLVAN_PROXY_URL,
+    [string]$ProxyToken = $env:SYLVAN_PROXY_TOKEN
+)
+
 $ErrorActionPreference = "Stop"
 
-Write-Host "Building Sylvan standalone Windows package..."
+Write-Host "Building Sylvan standalone Windows package (v$Version)..."
 .\.venv\Scripts\python.exe -m PyInstaller `
   --noconfirm `
   --clean `
@@ -22,7 +28,17 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $outDir = "dist\Sylvan"
-if (Test-Path ".env") {
+if ($ProxyUrl -and $ProxyToken) {
+    @(
+        "# Sylvan Keyless Proxy Mode (Gemini keys stay on your Cloudflare Worker)",
+        "SYLVAN_PROXY_URL=$ProxyUrl",
+        "SYLVAN_PROXY_TOKEN=$ProxyToken",
+        "SYLVAN_MODEL=gemini-4-live",
+        "SYLVAN_TOAST_TIMEOUT_SECONDS=30",
+        "SYLVAN_WATCH_INTERVAL_SECONDS=3.0"
+    ) | Set-Content -Path "$outDir\.env" -Encoding UTF8
+    Write-Host "Wrote keyless proxy .env to $outDir\.env"
+} elseif (Test-Path ".env") {
     Copy-Item ".env" "$outDir\.env" -Force
 }
 
@@ -35,13 +51,10 @@ Sylvan Desktop Copilot (Windows)
 3. Press Esc anytime to interrupt Sylvan while it is acting or speaking.
 4. Press Ctrl+Alt+X for the emergency kill switch.
 
-Adding Extra API Keys (to avoid rate limits):
-Open the included .env file in Notepad and add comma-separated keys to GEMINI_API_KEYS:
-  GEMINI_API_KEY=your_first_key
-  GEMINI_API_KEYS=your_second_key,your_third_key
+This build uses Sylvan's Cloudflare Worker proxy — no Gemini API key setup is required.
 "@ | Set-Content -Path "$outDir\README_RUN.txt" -Encoding UTF8
 
-$zipPath = "dist\Sylvan-v1.0.0-win64.zip"
+$zipPath = "dist\Sylvan-v$Version-win64.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path "$outDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
 Write-Host "Created $zipPath"

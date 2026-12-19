@@ -914,8 +914,8 @@ class SylvanLiveClient:
         if not allowed:
             return {"status": "blocked", "detail": reason}
         active_key = self._current_api_key()
-        if not active_key:
-            return {"status": "error", "detail": "API key unavailable."}
+        if not self.config.has_auth():
+            return {"status": "error", "detail": "API key or proxy URL unavailable."}
         comp = complexity.strip().lower()
         level = (
             types.ThinkingLevel.HIGH
@@ -923,7 +923,7 @@ class SylvanLiveClient:
             else (types.ThinkingLevel.LOW if comp == "low" else types.ThinkingLevel.MEDIUM)
         )
         try:
-            client = self._genai_client or genai.Client(api_key=active_key)
+            client = self._genai_client or self.config.build_genai_client(active_key if not self.config.proxy_url else "")
             prompt = (
                 "Give a concise, concrete answer or numbered step-by-step action plan (under 150 words).\n"
                 f"Task: {task}\n"
@@ -1433,16 +1433,13 @@ class SylvanLiveClient:
 
     async def preview_voice(self, voice_name: str) -> None:
         """Fetch (or reuse cached) 24 kHz PCM sample for voice_name and play it."""
-        if not self.config.api_key:
-            raise ValueError("GEMINI_API_KEY is missing.")
+        if not self.config.has_auth():
+            raise ValueError("GEMINI_API_KEY or SYLVAN_PROXY_URL is missing.")
         chosen = voice_name.strip() or "Puck"
         pcm = self._preview_cache.get(chosen)
 
         if pcm is None:
-            client = self._genai_client or genai.Client(
-                api_key=self.config.api_key,
-                http_options={"api_version": "v1beta"},
-            )
+            client = self._genai_client or self.config.build_genai_client()
             preview_cfg = types.LiveConnectConfig(
                 response_modalities=["AUDIO"],
                 speech_config=types.SpeechConfig(
@@ -1552,18 +1549,15 @@ class SylvanLiveClient:
 
     async def run(self) -> None:
         """Connect to Gemini Live API and run until stopped or killed."""
-        active_key = self._current_api_key()
-        if not active_key:
-            raise ValueError("GEMINI_API_KEY is missing. Add it to .env next to Sylvan.")
+        if not self.config.has_auth():
+            raise ValueError("GEMINI_API_KEY or SYLVAN_PROXY_URL is missing. Add it to .env next to Sylvan.")
 
         self._stop_event.clear()
         self.safety.reset_kill_switch()
         self._last_activity = time.monotonic()
 
-        client = genai.Client(
-            api_key=active_key,
-            http_options={"api_version": "v1beta"},
-        )
+        active_key = self._current_api_key()
+        client = self.config.build_genai_client(active_key if not self.config.proxy_url else "")
         self._genai_client = client
         self.actions.genai_client = client
         if self.turbo_mode:
