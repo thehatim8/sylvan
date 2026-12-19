@@ -357,13 +357,29 @@ def test_bring_window_to_front_does_not_restore_non_minimized_window(monkeypatch
         def ShowWindow(self, hwnd, cmd):
             calls.append(("ShowWindow", hwnd, cmd))
 
+        def GetForegroundWindow(self):
+            return 99999
+
+        def GetWindowThreadProcessId(self, _hwnd, _pid):
+            return 2222
+
+        def AttachThreadInput(self, _cur, _fg, _attach):
+            return True
+
+        def BringWindowToTop(self, hwnd):
+            calls.append(("BringWindowToTop", hwnd))
+
+        def keybd_event(self, *_args):
+            pass
+
         def SetForegroundWindow(self, hwnd):
             calls.append(("SetForegroundWindow", hwnd))
 
     monkeypatch.setattr(ctypes.windll, "user32", _FakeUser32())
     matched = _bring_window_to_front("Google Chrome")
     assert matched == "Google Chrome"
-    assert calls == [("SetForegroundWindow", 12345)]
+    assert ("SetForegroundWindow", 12345) in calls
+    assert not any(c[0] == "ShowWindow" for c in calls)
 
 
 @pytest.mark.asyncio
@@ -1938,3 +1954,114 @@ async def test_live_client_run_overlaps_audio_start_and_recovers_from_connect_er
     assert attempts["count"] == 2
     assert "audio_start" in events
     assert "audio_stop" in events
+
+
+@pytest.mark.asyncio
+async def test_get_disk_usage_tier0_and_sorted_sizes(tmp_path):
+    from sylvan.safety import ActionTier
+
+    big_dir = tmp_path / "big_folder"
+    big_dir.mkdir()
+    (big_dir / "huge.bin").write_bytes(b"x" * 4096)
+    small_dir = tmp_path / "small_folder"
+    small_dir.mkdir()
+    (small_dir / "tiny.txt").write_text("hi", encoding="utf-8")
+    (tmp_path / "root_file.dat").write_bytes(b"y" * 1024)
+
+    safety = SafetyPolicy()
+    decision = safety.classify("get_disk_usage", {"path": str(tmp_path)})
+    assert decision.tier == ActionTier.TIER_0_READ
+    assert decision.requires_toast is False
+
+    actions = WindowsActions(safety=safety, config=SylvanConfig(api_key="dummy"))
+    res = await actions.get_disk_usage(str(tmp_path), top_n=5)
+    assert res["status"] == "ok"
+    assert res["drive_total_gb"] > 0
+    assert [e["name"] for e in res["entries"]] == ["big_folder", "root_file.dat", "small_folder"]
+    assert res["entries"][0]["type"] == "dir"
+    assert res["entries"][1]["type"] == "file"
+
+
+@pytest.mark.asyncio
+async def test_open_application_bare_domain_vs_local_file(monkeypatch):
+    launched = []
+    monkeypatch.setattr("sylvan.windows.actions.os.startfile", lambda target: launched.append(target))
+    monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _q: None)
+    monkeypatch.setattr("sylvan.windows.actions.shutil.which", lambda _q: None)
+    monkeypatch.setattr(
+        "sylvan.windows.actions.subprocess.run",
+        lambda *_a, **_kw: type("R", (), {"stdout": "", "stderr": "", "returncode": 0})(),
+    )
+
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy", turbo_mode=True))
+    res_web = await actions.open_application("instagram.com")
+    assert res_web["status"] == "ok"
+    assert launched == ["https://instagram.com"]
+
+    res_ahk = await actions.open_application("mediacontrols.ahk")
+    assert res_ahk["status"] == "error"
+    assert launched == ["https://instagram.com"]
+
+
+@pytest.mark.asyncio
+async def test_browser_navigate_falls_back_to_startfile_when_chrome_focus_fails(monkeypatch):
+    opened = []
+    hotkeys = []
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
+
+    async def _no_cdp(*_a, **_kw):
+        return {"status": "error", "detail": "CDP off"}
+
+    monkeypatch.setattr(actions.chrome, "navigate", _no_cdp)
+    monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _q: None)
+    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: "Discord")
+    monkeypatch.setattr("sylvan.windows.actions._capture_viewport_thumb", lambda: None)
+    monkeypatch.setattr("sylvan.windows.actions.os.startfile", lambda url: opened.append(url))
+    monkeypatch.setattr("sylvan.windows.actions.pyautogui.hotkey", lambda *k: hotkeys.append(k))
+
+    async def _fast_ready(**_kw):
+        return {"window": "Instagram - Google Chrome", "page_ready": True}
+
+    monkeypatch.setattr(actions, "_wait_for_page_ready", _fast_ready)
+
+    res = await actions.browser_navigate("https://www.instagram.com", new_tab=False)
+    assert res["status"] == "ok"
+    assert opened == ["https://www.instagram.com"]
+    assert hotkeys == []
+
+
+@pytest.mark.asyncio
+async def test_auto_see_skips_sylvanhud_window_title(monkeypatch):
+    from sylvan.audio.stream import AudioEngine
+    from sylvan.live.client import SylvanLiveClient
+    from sylvan.windows.screen import ScreenCapture
+
+    monkeypatch.setattr(
+        "sylvan.live.client.capture_screen_jpeg",
+        lambda *_a, **_kw: ScreenCapture(
+            jpeg_bytes=b"img",
+            width=100,
+            height=100,
+            screen_width=1920,
+            screen_height=1080,
+            window_title="SylvanHUD",
+            redacted=False,
+        ),
+    )
+    monkeypatch.setattr("sylvan.live.client._get_target_window_title", lambda: "WhatsApp")
+
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
+
+    async def _fake_focus(title_substring: str):
+        return {"status": "ok", "detail": f"Focused {title_substring}"}
+
+    monkeypatch.setattr(actions, "focus_window", _fake_focus)
+    client = SylvanLiveClient(
+        config=SylvanConfig(api_key="dummy"),
+        safety=SafetyPolicy(),
+        audio=AudioEngine(),
+        actions=actions,
+    )
+    res = await client._dispatch_tool("focus_window", {"title_substring": "WhatsApp"})
+    assert res["status"] == "ok"
+    assert res["window"] == "WhatsApp"

@@ -39,6 +39,7 @@ TIER_0_TOOLS = frozenset({
     "get_current_datetime",
     "get_recent_actions",
     "list_directory",
+    "get_disk_usage",
     "list_running_apps",
     "wait_seconds",
     "browser_list_tabs",

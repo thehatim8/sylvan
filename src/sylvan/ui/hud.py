@@ -134,6 +134,12 @@ class _OrbWidget(QWidget):
         self._turbo_blend = 1.0
         self._t = 0.0
         self._orbit_phase = 0.0
+        self._orb_angles = [0.0, 2.094395, 4.188790]
+        self._think_blend = 0.0
+        self._act_blend = 0.0
+        self._speak_blend = 0.0
+        self._orb_trails: list[list[tuple[float, float]]] = [[], [], []]
+        self._last_tick_t = time.monotonic()
         self._spin = 0.0
         self._c1 = [56.0, 189.0, 248.0]
         self._c2 = [129.0, 140.0, 248.0]
@@ -153,6 +159,7 @@ class _OrbWidget(QWidget):
         self._mood_idx = 0
         self._activity_mood_until = 0.0
         self._anim_timer = QTimer(self)
+        self._anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._anim_timer.setInterval(50 if self._style == "classic" else 16)
         self._anim_timer.timeout.connect(self._tick)
         self._anim_timer.start()
@@ -277,7 +284,11 @@ class _OrbWidget(QWidget):
             base_speed *= 1.3
             target_energy = min(1.0, target_energy + 0.18)
 
-        self._t = (self._t + base_speed) % (200.0 * math.pi)
+        now = time.monotonic()
+        dt_scale = max(0.25, min(3.0, (now - self._last_tick_t) / 0.016))
+        self._last_tick_t = now
+
+        self._t = (self._t + base_speed * dt_scale) % (200.0 * math.pi)
         orbit_rate = {
             "Idle": 0.018,
             "Connecting...": 0.055,
@@ -288,19 +299,53 @@ class _OrbWidget(QWidget):
         }.get(self._status, 0.036)
         if self._hovered:
             orbit_rate *= 1.25
-        self._orbit_phase = (self._orbit_phase + orbit_rate) % (200.0 * math.pi)
-        self._spin = (self._spin + base_speed * 32.0) % 360.0
-        self._energy += (target_energy - self._energy) * 0.10
+        self._orbit_phase = (self._orbit_phase + orbit_rate * dt_scale) % (200.0 * math.pi)
+
+        # Smoothly blend state pose weights so switching states never teleports the 3 orbiting orbs
+        blend_k = 1.0 - (0.88 ** dt_scale)
+        self._think_blend += ((1.0 if self._status == "Thinking..." else 0.0) - self._think_blend) * blend_k
+        self._act_blend += ((1.0 if self._status == "Acting" else 0.0) - self._act_blend) * blend_k
+        self._speak_blend += ((1.0 if self._status == "Speaking" else 0.0) - self._speak_blend) * blend_k
+
+        # Integrate each orbiting orb's own angle continuously (no discontinuous phase multipliers)
+        base_rates = (1.0, 1.20, 1.40)
+        think_rates = (1.0, 1.28, 1.56)
+        act_rates = (1.25, -1.47, 1.69)
+        speak_rates = (1.10, 1.28, 1.46)
+        norm_w = max(0.0, 1.0 - self._think_blend - self._act_blend - self._speak_blend)
+        for d_idx in range(3):
+            w_rate = (
+                norm_w * base_rates[d_idx]
+                + self._think_blend * think_rates[d_idx]
+                + self._act_blend * act_rates[d_idx]
+                + self._speak_blend * speak_rates[d_idx]
+            )
+            self._orb_angles[d_idx] = (
+                self._orb_angles[d_idx] + orbit_rate * w_rate * dt_scale
+            ) % (2.0 * math.pi)
+
+        self._spin = (self._spin + base_speed * 32.0 * dt_scale) % 360.0
+        self._energy += (target_energy - self._energy) * (1.0 - (0.90 ** dt_scale))
         turbo_target = 1.0 if self._turbo else 0.0
-        self._turbo_blend += (turbo_target - self._turbo_blend) * 0.14
+        self._turbo_blend += (turbo_target - self._turbo_blend) * (1.0 - (0.86 ** dt_scale))
+
+        # Record continuous trail history for the 3 orbiting orbs in ferrofluid mode
+        if self._style == "ferrofluid":
+            base_r = 16.0 + 1.3 * self._energy + (1.0 if self._hovered else 0.0)
+            for d_idx in range(3):
+                ox, oy, _, _ = self._orbit_orb_pose(d_idx, base_r, self._energy)
+                trail = self._orb_trails[d_idx]
+                trail.append((ox, oy))
+                if len(trail) > 7:
+                    del trail[:-7]
 
         t1, t2, t3 = self._PALETTES.get(self._status, self._PALETTES["Listening"])
+        color_k = 1.0 - (0.88 ** dt_scale)
         for cur, tgt in ((self._c1, t1), (self._c2, t2), (self._c3, t3)):
             for i in range(3):
-                cur[i] += (tgt[i] - cur[i]) * 0.12
+                cur[i] += (tgt[i] - cur[i]) * color_k
 
         # Companion face blink, gaze smoothing, and periodic mood micro-expressions
-        now = time.monotonic()
         self._gaze_x += (self._target_gaze_x - self._gaze_x) * 0.14
         self._gaze_y += (self._target_gaze_y - self._gaze_y) * 0.14
         if self._blink_phase >= 0.0:
@@ -729,62 +774,60 @@ class _OrbWidget(QWidget):
         )
 
     def _orbit_orb_pose(
-        self, d_idx: int, phase: float, base_r: float, e: float
+        self, d_idx: int, base_r: float, e: float
     ) -> tuple[float, float, float, float]:
-        """Return (ox, oy, z, size_scale) offsets relative to center for orbiting orb d_idx."""
-        status = self._status
-        if status == "Thinking...":
-            # 3D atomic / gyroscopic weave: 3 tilted planes rotated 60 deg apart
-            speed = (1.0, 1.28, 1.56)[d_idx]
-            ang = phase * speed + d_idx * 2.0944
-            rx = min(23.2, base_r + 5.2 + 0.9 * math.sin(phase * 1.4 + d_idx))
-            ry = 9.2 + 1.4 * math.cos(phase * 0.9 + d_idx)
-            lx = math.cos(ang) * rx
-            ly = math.sin(ang) * ry
-            z = math.sin(ang)
-            tilt = d_idx * (math.pi / 3.0) + phase * 0.08
-            ct, st = math.cos(tilt), math.sin(tilt)
-            ox = lx * ct - ly * st
-            oy = lx * st + ly * ct
-            size_scale = 0.88 + 0.28 * z
-            return ox, oy, z, size_scale
+        """Return smoothly blended (ox, oy, z, size_scale) using continuous per-orb angles."""
+        ang = self._orb_angles[d_idx]
+        phase = self._orbit_phase
+        tb = self._think_blend
+        ab = self._act_blend
+        sb = self._speak_blend
+        nb = max(0.0, 1.0 - tb - ab - sb)
 
-        if status == "Acting":
-            # High-energy slingshot vortex: middle orb counter-rotates with sharp radial bursts
-            direction = -1.0 if d_idx == 1 else 1.0
-            ang = direction * phase * (1.25 + 0.22 * d_idx) + d_idx * 2.0944
-            burst = abs(math.sin(phase * 2.4 + d_idx * 1.05))
-            dist = min(23.6, base_r + 2.4 + 4.4 * burst)
-            squash = 0.86 + 0.14 * math.sin(phase * 1.8 + d_idx)
-            ox = math.cos(ang) * dist
-            oy = math.sin(ang) * dist * squash
-            z = math.sin(ang + 0.35 * d_idx)
-            size_scale = 0.95 + 0.32 * burst + 0.14 * z
-            return ox, oy, z, size_scale
+        # Normal / Idle / Listening / Connecting pose
+        amp_n = 1.6 if self._status != "Idle" else 0.9
+        dist_n = min(23.2, base_r + 3.4 + amp_n * math.sin(phase * 1.6 + d_idx))
+        lx_n = math.cos(ang) * dist_n
+        ly_n = math.sin(ang) * dist_n * 0.82
+        tilt_n = 0.22 * (d_idx - 1)
+        cn, sn = math.cos(tilt_n), math.sin(tilt_n)
+        ox_n, oy_n = lx_n * cn - ly_n * sn, lx_n * sn + ly_n * cn
+        z_n = math.sin(ang)
+        sz_n = 0.86 + 0.22 * z_n
 
-        if status == "Speaking":
-            # Rhythmic voice-reactive elliptical orbit with bouncy radial waves
-            ang = phase * (1.1 + 0.18 * d_idx) + d_idx * 2.0944
-            bounce = math.sin(phase * 3.1 + d_idx * 2.0944)
-            dist = min(23.4, base_r + 3.6 + 2.2 * bounce)
-            ox = math.cos(ang) * dist
-            oy = math.sin(ang) * dist * 0.84
-            z = math.sin(ang)
-            size_scale = 0.92 + 0.22 * z + 0.12 * abs(bounce)
-            return ox, oy, z, size_scale
+        # Thinking pose: 3D atomic / gyroscopic weave across 3 tilted planes
+        rx_t = min(23.2, base_r + 5.2 + 0.9 * math.sin(phase * 1.4 + d_idx))
+        ry_t = 9.2 + 1.4 * math.cos(phase * 0.9 + d_idx)
+        lx_t = math.cos(ang) * rx_t
+        ly_t = math.sin(ang) * ry_t
+        tilt_t = d_idx * (math.pi / 3.0) + phase * 0.08
+        ct, st = math.cos(tilt_t), math.sin(tilt_t)
+        ox_t, oy_t = lx_t * ct - ly_t * st, lx_t * st + ly_t * ct
+        z_t = math.sin(ang)
+        sz_t = 0.88 + 0.28 * z_t
 
-        # Idle / Listening / Connecting...: smooth tilted harmonic drift
-        ang = phase * (1.0 + 0.2 * d_idx) + d_idx * 2.0944
-        amp = 1.6 if status != "Idle" else 0.9
-        dist = min(23.2, base_r + 3.4 + amp * math.sin(phase * 1.6 + d_idx))
-        tilt = 0.22 * (d_idx - 1)
-        lx = math.cos(ang) * dist
-        ly = math.sin(ang) * dist * 0.82
-        ct, st = math.cos(tilt), math.sin(tilt)
-        ox = lx * ct - ly * st
-        oy = lx * st + ly * ct
-        z = math.sin(ang)
-        size_scale = 0.86 + 0.22 * z
+        # Acting pose: high-energy slingshot vortex with sharp radial bursts
+        burst = abs(math.sin(phase * 2.4 + d_idx * 1.05))
+        dist_a = min(23.6, base_r + 2.4 + 4.4 * burst)
+        squash_a = 0.86 + 0.14 * math.sin(phase * 1.8 + d_idx)
+        ox_a = math.cos(ang) * dist_a
+        oy_a = math.sin(ang) * dist_a * squash_a
+        z_a = math.sin(ang + 0.35 * d_idx)
+        sz_a = 0.95 + 0.32 * burst + 0.14 * z_a
+
+        # Speaking pose: rhythmic voice-reactive elliptical bounce
+        bounce = math.sin(phase * 3.1 + d_idx * 2.0944)
+        dist_s = min(23.4, base_r + 3.6 + 2.2 * bounce)
+        ox_s = math.cos(ang) * dist_s
+        oy_s = math.sin(ang) * dist_s * 0.84
+        z_s = math.sin(ang)
+        sz_s = 0.92 + 0.22 * z_s + 0.12 * abs(bounce)
+
+        w_sum = max(1e-6, nb + tb + ab + sb)
+        ox = (nb * ox_n + tb * ox_t + ab * ox_a + sb * ox_s) / w_sum
+        oy = (nb * oy_n + tb * oy_t + ab * oy_a + sb * oy_s) / w_sum
+        z = (nb * z_n + tb * z_t + ab * z_a + sb * z_s) / w_sum
+        size_scale = (nb * sz_n + tb * sz_t + ab * sz_a + sb * sz_s) / w_sum
         return ox, oy, z, size_scale
 
     def _paint_orbit_orbs(
@@ -811,12 +854,11 @@ class _OrbWidget(QWidget):
 
         is_idle = self._status == "Idle" and not self._hovered
         vis_alpha = 0.58 if is_idle else 1.0
-        trail_steps = 6 if self._status == "Acting" else (5 if self._status == "Thinking..." else 3)
-        trail_dt = 0.11 if self._status == "Acting" else (0.14 if self._status == "Thinking..." else 0.10)
+        max_trail = 6 if self._act_blend > 0.3 else (5 if self._think_blend > 0.3 else 3)
 
         p.setPen(Qt.PenStyle.NoPen)
         for d_idx in range(3):
-            ox, oy, z, size_scale = self._orbit_orb_pose(d_idx, self._orbit_phase, base_r, e)
+            ox, oy, z, size_scale = self._orbit_orb_pose(d_idx, base_r, e)
             if (z >= 0.0) != front:
                 continue
 
@@ -827,17 +869,17 @@ class _OrbWidget(QWidget):
             if is_idle:
                 dr *= 0.85
 
-            # Tapered comet / motion trail behind each orbiting orb
-            for s in range(trail_steps, 0, -1):
-                tx_off, ty_off, _, t_scale = self._orbit_orb_pose(
-                    d_idx, self._orbit_phase - s * trail_dt, base_r, e
-                )
-                frac = 1.0 - (s / (trail_steps + 1))
-                t_alpha = int((125 if self._status == "Acting" else 95) * (frac ** 1.7) * depth_alpha)
-                tr = max(0.55, dr * (0.32 + 0.52 * frac))
-                tc = QColor(mid_col.red(), mid_col.green(), mid_col.blue(), t_alpha)
-                p.setBrush(tc)
-                p.drawEllipse(QPointF(cx + tx_off, cy + ty_off), tr, tr)
+            # Tapered comet / motion trail from actual continuous recent positions
+            trail = self._orb_trails[d_idx]
+            if len(trail) > 1:
+                pts = trail[-(max_trail + 1):-1]
+                n_pts = len(pts)
+                for i, (tx_off, ty_off) in enumerate(pts):
+                    frac = (i + 1) / (n_pts + 1)
+                    t_alpha = int((125 if self._act_blend > 0.3 else 95) * (frac ** 1.7) * depth_alpha)
+                    tr = max(0.55, dr * (0.32 + 0.52 * frac))
+                    p.setBrush(QColor(mid_col.red(), mid_col.green(), mid_col.blue(), t_alpha))
+                    p.drawEllipse(QPointF(cx + tx_off, cy + ty_off), tr, tr)
 
             # Soft outer glow halo around the orbiting orb
             halo_r = dr * 2.25
@@ -1754,7 +1796,8 @@ class SylvanHUD(QWidget):
         margin = 8
         x = avail.left() + margin if "left" in self._corner else avail.right() - size.width() - margin
         y = avail.top() + margin if "top" in self._corner else avail.bottom() - size.height() - margin
-        self.setGeometry(x, y, size.width(), size.height())
+        if self.x() != x or self.y() != y or self.width() != size.width() or self.height() != size.height():
+            self.setGeometry(x, y, size.width(), size.height())
 
     def _expand(self) -> None:
         self._collapse_timer.stop()
@@ -1841,22 +1884,34 @@ class SylvanHUD(QWidget):
             "Error": "#fca5a5",
         }
         recent = self._history[-3:]
+        changed = False
         for idx, lbl in enumerate(self._feed_labels):
             if idx < len(recent):
                 role, text = recent[idx]
                 snippet = text if len(text) <= 78 else text[:75] + "..."
                 color = role_colors.get(role, "#e2e8f0")
-                opacity = "rgba(255, 255, 255, 255)" if idx == len(recent) - 1 else "rgba(226, 232, 240, 195)"
-                lbl.setStyleSheet(
-                    f"background: transparent; border: none; font-size: 11px; "
-                    f"font-weight: 600; color: {color if idx == len(recent) - 1 else opacity}; "
-                    f"font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif;"
-                )
-                lbl.setText(f"{role}: {snippet}")
-                lbl.show()
+                target_color = color if idx == len(recent) - 1 else "rgba(226, 232, 240, 195)"
+                if lbl.property("_cached_color") != target_color:
+                    lbl.setProperty("_cached_color", target_color)
+                    lbl.setStyleSheet(
+                        f"background: transparent; border: none; font-size: 11px; "
+                        f"font-weight: 600; color: {target_color}; "
+                        f"font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif;"
+                    )
+                new_text = f"{role}: {snippet}"
+                if lbl.text() != new_text:
+                    lbl.setText(new_text)
+                    changed = True
+                if not lbl.isVisible():
+                    lbl.show()
+                    changed = True
             else:
-                lbl.setText("")
-                lbl.hide()
+                if lbl.text():
+                    lbl.setText("")
+                    changed = True
+                if lbl.isVisible():
+                    lbl.hide()
+                    changed = True
 
         should_show = (
             not self._expanded
@@ -1865,13 +1920,18 @@ class SylvanHUD(QWidget):
             and bool(recent)
             and (self._current_status in ("Thinking...", "Acting", "Speaking") or self._feed_hide_timer.isActive())
         )
-        if should_show:
-            self._feed_widget.show()
-        elif not self._feed_widget.isVisible():
+        was_visible = self._feed_widget.isVisible()
+        if should_show == was_visible and not changed:
             return
-        else:
-            self._feed_widget.hide()
-        self._position_at_corner()
+        self.setUpdatesEnabled(False)
+        try:
+            if should_show:
+                self._feed_widget.show()
+            else:
+                self._feed_widget.hide()
+            self._position_at_corner()
+        finally:
+            self.setUpdatesEnabled(True)
 
     def eventFilter(self, watched, event) -> bool:
         if watched is getattr(self, "_input", None):

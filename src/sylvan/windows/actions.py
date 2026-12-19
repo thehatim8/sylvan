@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -298,7 +299,25 @@ def _bring_window_to_front(title_substring: str) -> Optional[str]:
     hwnd, title = matched[0]
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, 9)  # SW_RESTORE only if minimized; never un-maximize/resize!
-    user32.SetForegroundWindow(hwnd)
+    fg_hwnd = user32.GetForegroundWindow()
+    if fg_hwnd != hwnd:
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        attached = False
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        if user32.GetForegroundWindow() != hwnd:
+            # Windows Foreground Lock fallback: brief Alt tap unlocks SetForegroundWindow
+            user32.keybd_event(0x12, 0, 0, 0)
+            user32.keybd_event(0x12, 0, 2, 0)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
     return title
 
 
@@ -1459,6 +1478,25 @@ class WindowsActions:
             is_settings_uri = low.startswith("ms-settings:")
             is_file_path = ("\\" in cleaned or "/" in cleaned) and not is_web_url and "://" not in cleaned
             has_custom_scheme = ("://" in cleaned or (cleaned.endswith(":") and len(cleaned) > 2)) and not is_web_url and not is_settings_uri
+            _local_file_exts = (
+                ".exe", ".bat", ".cmd", ".msi", ".ahk", ".py", ".js", ".ts", ".json",
+                ".txt", ".md", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+                ".png", ".jpg", ".jpeg", ".gif", ".mp4", ".mp3", ".zip", ".rar", ".7z",
+                ".lnk", ".ini", ".cfg", ".log",
+            )
+            is_bare_domain = (
+                not is_web_url
+                and not is_settings_uri
+                and not has_custom_scheme
+                and "\\" not in cleaned
+                and not low.endswith(_local_file_exts)
+                and bool(re.match(r"^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:/[^\s]*)?$", cleaned))
+                and not Path(cleaned).exists()
+            )
+            if is_bare_domain:
+                os.startfile(f"https://{cleaned}")  # type: ignore[attr-defined]
+                time.sleep(0.5 if self.config.turbo_mode else 1.2)
+                return {"status": "ok", "detail": f"Launched 'https://{cleaned}'."}
 
             # 1. Web URLs, ms-settings:, and existing local files/folders open directly via os.startfile
             if is_web_url or is_settings_uri or (is_file_path and Path(cleaned).exists()):
@@ -1557,6 +1595,101 @@ class WindowsActions:
             return {"status": "ok", "path": str(target), "items": items}
 
         return await asyncio.to_thread(_list)
+
+    async def get_disk_usage(self, path: str, top_n: int = 10) -> dict[str, Any]:
+        """Measure drive capacity and top largest folders/files inside a directory."""
+        args = {"path": path, "top_n": top_n}
+        if blocked := await self._guard("get_disk_usage", args):
+            return blocked
+
+        def _measure() -> dict[str, Any]:
+            raw = path.strip()
+            if len(raw) == 2 and raw[1] == ":" and raw[0].isalpha():
+                raw = f"{raw}\\"
+            target = Path(raw).expanduser()
+            if not target.exists():
+                return {"status": "error", "detail": f"Path not found: {target}"}
+            if not target.is_dir():
+                return {"status": "error", "detail": f"Not a directory: {target}"}
+
+            usage = shutil.disk_usage(target)
+            gb = 1024 ** 3
+            mb = 1024 ** 2
+            deadline = time.monotonic() + 8.0
+            partial = False
+
+            def _dir_size(dir_path: str) -> int:
+                nonlocal partial
+                total = 0
+                stack = [dir_path]
+                while stack:
+                    if time.monotonic() > deadline:
+                        partial = True
+                        break
+                    cur = stack.pop()
+                    try:
+                        with os.scandir(cur) as it:
+                            for entry in it:
+                                try:
+                                    if entry.is_dir(follow_symlinks=False):
+                                        stack.append(entry.path)
+                                    elif entry.is_file(follow_symlinks=False):
+                                        total += entry.stat(follow_symlinks=False).st_size
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+                return total
+
+            entries: list[tuple[int, str, str]] = []
+            try:
+                with os.scandir(target) as it:
+                    for entry in it:
+                        if time.monotonic() > deadline:
+                            partial = True
+                            break
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                size = _dir_size(entry.path)
+                                entries.append((size, entry.name, "dir"))
+                            elif entry.is_file(follow_symlinks=False):
+                                size = entry.stat(follow_symlinks=False).st_size
+                                entries.append((size, entry.name, "file"))
+                        except OSError:
+                            continue
+            except OSError as exc:
+                return {"status": "error", "detail": str(exc)}
+
+            entries.sort(key=lambda item: item[0], reverse=True)
+            limit = max(1, min(30, int(top_n)))
+            top_items = [
+                {
+                    "name": name,
+                    "type": kind,
+                    "size_gb": round(size / gb, 2),
+                    "size_mb": round(size / mb, 1),
+                }
+                for size, name, kind in entries[:limit]
+            ]
+            top_summary = ", ".join(
+                f"{it['name']} ({it['size_gb']} GB)" if it["size_gb"] >= 0.1 else f"{it['name']} ({it['size_mb']} MB)"
+                for it in top_items[:5]
+            )
+            return {
+                "status": "ok",
+                "path": str(target),
+                "drive_total_gb": round(usage.total / gb, 2),
+                "drive_used_gb": round(usage.used / gb, 2),
+                "drive_free_gb": round(usage.free / gb, 2),
+                "partial": partial,
+                "entries": top_items,
+                "detail": (
+                    f"{target}: {round(usage.used / gb, 2)}/{round(usage.total / gb, 2)} GB used "
+                    f"({round(usage.free / gb, 2)} GB free). Top: {top_summary or 'empty'}."
+                ),
+            }
+
+        return await asyncio.to_thread(_measure)
 
     async def delete_path(self, path: str) -> dict[str, Any]:
         """Delete a file or folder recursively (Tier 2 Allow/Block Toast)."""
@@ -2022,17 +2155,26 @@ class WindowsActions:
                 "detail": f"Opened '{target_url}' in a new browser tab ({ready['window'] or 'Chrome'}).",
             })
 
+        def _focus_chrome_verified() -> bool:
+            brought = _bring_window_to_front("Google Chrome")
+            if not brought:
+                return False
+            time.sleep(0.15)
+            return "chrome" in _get_target_window_title().lower()
+
         if new_tab and is_internal_scheme:
-            def _nav_new_internal() -> None:
-                _bring_window_to_front("Google Chrome")
-                time.sleep(0.2)
+            def _nav_new_internal() -> bool:
+                if not _focus_chrome_verified():
+                    return False
                 pyautogui.hotkey("ctrl", "t")
                 time.sleep(0.15)
                 _paste_preserving_clipboard(target_url)
                 time.sleep(0.05)
                 pyautogui.press("enter")
+                return True
 
-            await asyncio.to_thread(_nav_new_internal)
+            if not await asyncio.to_thread(_nav_new_internal):
+                return {"status": "error", "detail": "Could not focus Google Chrome to open internal URL."}
             ready = await self._wait_for_page_ready(
                 initial_title=initial_title,
                 initial_thumb=initial_thumb,
@@ -2046,16 +2188,21 @@ class WindowsActions:
                 "detail": f"Opened '{target_url}' in a new Chrome tab.",
             })
 
-        def _nav_current() -> None:
-            _bring_window_to_front("Google Chrome")
-            time.sleep(0.2)
+        def _nav_current() -> bool:
+            if not _focus_chrome_verified():
+                if not is_internal_scheme:
+                    os.startfile(target_url)  # type: ignore[attr-defined]
+                    return True
+                return False
             pyautogui.hotkey("ctrl", "l")
             time.sleep(0.1)
             _paste_preserving_clipboard(target_url)
             time.sleep(0.05)
             pyautogui.press("enter")
+            return True
 
-        await asyncio.to_thread(_nav_current)
+        if not await asyncio.to_thread(_nav_current):
+            return {"status": "error", "detail": "Could not focus Google Chrome to open internal URL."}
         ready = await self._wait_for_page_ready(
             initial_title=initial_title,
             initial_thumb=initial_thumb,

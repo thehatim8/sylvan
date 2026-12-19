@@ -18,7 +18,7 @@ from sylvan.audio.stream import AudioEngine
 from sylvan.automation import AutomationManager
 from sylvan.config import PROJECT_ROOT, SylvanConfig
 from sylvan.safety import SafetyPolicy
-from sylvan.windows.actions import WindowsActions
+from sylvan.windows.actions import WindowsActions, _get_target_window_title
 from sylvan.windows.screen import ScreenCapture, capture_screen_jpeg
 
 SYSTEM_PROMPT = """You are Sylvan, a fast, visual Windows desktop OS copilot.
@@ -321,6 +321,21 @@ def _build_tool_declarations(non_blocking: bool = True) -> list[types.Tool]:
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={"path": types.Schema(type=types.Type.STRING)},
+                required=["path"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_disk_usage",
+            description=(
+                "Measure drive capacity/free space and return the top largest folders and files in GB/MB "
+                "(read-only, no toast). Use this for disk/storage usage questions instead of File Explorer."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "path": types.Schema(type=types.Type.STRING, description="Drive or directory path (e.g. 'D:\\' or 'C:\\Users\\...')"),
+                    "top_n": types.Schema(type=types.Type.INTEGER, description="Number of largest entries to return (default 10)"),
+                },
                 required=["path"],
             ),
         ),
@@ -769,6 +784,16 @@ class SylvanLiveClient:
         except Exception:
             return ""
         win_title = str(getattr(capture, "window_title", "") or "").strip()
+        low_win = win_title.lower()
+        if not win_title or "sylvanhud" in low_win or "sylvantoast" in low_win or "sylvanclickoverlay" in low_win:
+            try:
+                resolved = await asyncio.to_thread(_get_target_window_title)
+                if resolved and "sylvanhud" not in resolved.lower():
+                    win_title = resolved
+                else:
+                    win_title = ""
+            except Exception:
+                win_title = ""
         if getattr(capture, "jpeg_bytes", None) and not getattr(capture, "redacted", False):
             if force or capture.jpeg_bytes != self._last_watch_frame:
                 self._last_watch_frame = capture.jpeg_bytes
@@ -1224,8 +1249,15 @@ class SylvanLiveClient:
                             self._pending_screen = cap.jpeg_bytes
                             self._last_watch_frame = cap.jpeg_bytes
                             self._last_watch_time = time.monotonic()
-                        if getattr(cap, "window_title", None) and not res.get("window"):
-                            res["window"] = cap.window_title
+                        if not res.get("window"):
+                            cap_win = str(getattr(cap, "window_title", "") or "").strip()
+                            low_cap = cap_win.lower()
+                            if not cap_win or "sylvanhud" in low_cap or "sylvantoast" in low_cap or "sylvanclickoverlay" in low_cap:
+                                resolved_win = await asyncio.to_thread(_get_target_window_title)
+                                if resolved_win and "sylvanhud" not in resolved_win.lower():
+                                    res["window"] = resolved_win
+                            else:
+                                res["window"] = cap_win
                     except Exception:
                         pass
             detail_text = str(res.get("detail") or res.get("report") or res.get("text") or "")[:260]
@@ -1498,10 +1530,12 @@ class SylvanLiveClient:
         """Build LiveConnectConfig with live local time, profile, and recent working memory."""
         sys_prompt = SYSTEM_PROMPT
         now_local = datetime.now().astimezone()
+        home_dir = Path.home()
         sys_prompt += (
             f"\n\nCURRENT LOCAL DATE & TIME: {now_local.strftime('%A, %Y-%m-%d')} "
             f"{now_local.strftime('%I:%M %p').lstrip('0')} ({now_local.strftime('%H:%M')} {now_local.tzname() or ''}). "
             "Call `get_current_datetime()` anytime you need an updated live clock."
+            f"\nUSER PATHS: Home={home_dir}, Desktop={home_dir / 'Desktop'}, Downloads={home_dir / 'Downloads'}."
         )
         profile_block = self.actions.profile.format_for_prompt()
         if profile_block:
@@ -1582,6 +1616,7 @@ class SylvanLiveClient:
         self._active_tasks = [watchdog, audio_task]
 
         try:
+            connect_attempt = 0
             while not self._stop_event.is_set() and not self.safety.is_killed():
                 live_config = self._build_live_config(thinking_level, use_non_blocking)
                 ctx = client.aio.live.connect(
@@ -1590,7 +1625,9 @@ class SylvanLiveClient:
                 )
                 session = None
                 try:
-                    session = await asyncio.wait_for(ctx.__aenter__(), timeout=10.0)
+                    connect_timeout = 5.0 if connect_attempt == 0 else 10.0
+                    session = await asyncio.wait_for(ctx.__aenter__(), timeout=connect_timeout)
+                    connect_attempt = 0
                     if not audio_checked and audio_task is not None:
                         await audio_task
                         audio_checked = True
@@ -1615,6 +1652,7 @@ class SylvanLiveClient:
                 except Exception as exc:
                     if self._stop_event.is_set() or self.safety.is_killed():
                         break
+                    connect_attempt += 1
                     self._logger.warning("SESSION_RECONNECT: %s", exc)
                     if self._is_quota_error(exc) and self._rotate_api_key(str(exc)):
                         client = self._genai_client  # type: ignore[assignment]
