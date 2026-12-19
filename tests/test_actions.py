@@ -2175,3 +2175,145 @@ async def test_activate_and_focus_starts_when_idle_and_never_idles_when_active()
         await first_task
     except asyncio.CancelledError:
         pass
+
+
+@pytest.mark.asyncio
+async def test_browser_navigate_reuses_existing_tab_without_pinning(monkeypatch):
+    opened = []
+    clicks = []
+    pinned_calls = []
+
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
+
+    async def _no_cdp(*_a, **_kw):
+        return {"status": "error", "detail": "CDP off"}
+
+    monkeypatch.setattr(actions.chrome, "list_tabs", _no_cdp)
+    monkeypatch.setattr(actions.chrome, "navigate", _no_cdp)
+    monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _q: "Google Chrome")
+    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: "Hateem | Trello - Google Chrome")
+    monkeypatch.setattr(
+        "sylvan.windows.actions.get_chrome_tabs_uia",
+        lambda _m=50: [
+            {"index": 1, "title": "Gmail", "x": 150, "y": 20, "selected": True, "pinned": False},
+            {"index": 2, "title": "Hateem | Trello", "x": 350, "y": 20, "selected": False, "pinned": False},
+        ],
+    )
+    monkeypatch.setattr(
+        "sylvan.windows.actions._human_click",
+        lambda x, y, c, btn, _ret: clicks.append((x, y, btn)),
+    )
+    monkeypatch.setattr("sylvan.windows.actions.os.startfile", lambda url: opened.append(url))
+
+    async def _track_pin(**kw):
+        pinned_calls.append(kw)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(actions, "browser_pin_tab", _track_pin)
+
+    res = await actions.browser_navigate("https://trello.com/b/2jMuqKDf/hateem", new_tab=True, pin=False)
+    assert res["status"] == "ok"
+    assert res["reused_tab"] is True
+    assert opened == []
+    assert pinned_calls == []
+    assert clicks == [(350, 20, "left")]
+
+
+@pytest.mark.asyncio
+async def test_browser_navigate_reuse_existing_false_opens_new_tab(monkeypatch):
+    opened = []
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
+
+    async def _no_cdp(*_a, **_kw):
+        return {"status": "error", "detail": "CDP off"}
+
+    monkeypatch.setattr(actions.chrome, "navigate", _no_cdp)
+    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: "Trello - Google Chrome")
+    monkeypatch.setattr("sylvan.windows.actions._capture_viewport_thumb", lambda: None)
+    monkeypatch.setattr("sylvan.windows.actions.os.startfile", lambda url: opened.append(url))
+
+    async def _fast_ready(**_kw):
+        return {"window": "Trello - Google Chrome", "page_ready": True}
+
+    monkeypatch.setattr(actions, "_wait_for_page_ready", _fast_ready)
+
+    res = await actions.browser_navigate(
+        "https://trello.com/b/2jMuqKDf/hateem",
+        new_tab=True,
+        pin=False,
+        reuse_existing=False,
+    )
+    assert res["status"] == "ok"
+    assert opened == ["https://trello.com/b/2jMuqKDf/hateem"]
+
+
+@pytest.mark.asyncio
+async def test_browser_get_dom_elements_fallback_includes_screenshot(monkeypatch):
+    seen_args = []
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
+
+    async def _no_cdp():
+        return {"status": "error", "detail": "CDP off"}
+
+    async def _fake_screen_ui(include_screenshot: bool = False):
+        seen_args.append(include_screenshot)
+        return {"status": "ok", "window": "Hateem | Trello - Google Chrome", "controls": []}
+
+    monkeypatch.setattr(actions.chrome, "get_dom_elements", _no_cdp)
+    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: "Hateem | Trello - Google Chrome")
+    monkeypatch.setattr(actions, "get_screen_and_ui", _fake_screen_ui)
+
+    res = await actions.browser_get_dom_elements()
+    assert res["status"] == "ok"
+    assert seen_args == [True]
+
+
+@pytest.mark.asyncio
+async def test_receive_loop_silences_speech_after_esc_interrupt():
+    from types import SimpleNamespace
+    from sylvan.audio.stream import AudioEngine
+    from sylvan.live.client import SylvanLiveClient
+
+    played = []
+    transcripts = []
+    audio = AudioEngine()
+    audio.enqueue_playback = lambda data: played.append(data)
+
+    client = SylvanLiveClient(
+        config=SylvanConfig(api_key="dummy"),
+        safety=SafetyPolicy(),
+        audio=audio,
+        actions=WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy")),
+        on_transcript=lambda role, text: transcripts.append((role, text)),
+    )
+    client._turn_interrupted = True
+
+    events = [
+        SimpleNamespace(data=b"ghost-audio", server_content=None, tool_call=None),
+        SimpleNamespace(
+            data=None,
+            server_content=SimpleNamespace(
+                interrupted=False,
+                interaction_status=None,
+                input_transcription=None,
+                output_transcription=SimpleNamespace(text="I've drafted the message."),
+                turn_complete=True,
+            ),
+            tool_call=None,
+        ),
+    ]
+
+    class _FakeSession:
+        def __init__(self):
+            self._done = False
+
+        async def receive(self):
+            if self._done:
+                return
+            self._done = True
+            for ev in events:
+                yield ev
+
+    await client._receive_loop(_FakeSession())
+    assert played == []
+    assert transcripts == []

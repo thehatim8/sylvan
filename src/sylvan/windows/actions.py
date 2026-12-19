@@ -2131,9 +2131,18 @@ class WindowsActions:
 
         return {"window": cur_title, "page_ready": not _is_loading_title(cur_title)}
 
-    async def browser_navigate(self, url: str, new_tab: bool = False, pin: bool = False) -> dict[str, Any]:
-        """Navigate Chrome to a URL (current tab or new_tab=True, optionally pinning it)."""
-        if blocked := await self._guard("browser_navigate", {"url": url, "new_tab": new_tab, "pin": bool(pin)}):
+    async def browser_navigate(
+        self,
+        url: str,
+        new_tab: bool = False,
+        pin: bool = False,
+        reuse_existing: bool = True,
+    ) -> dict[str, Any]:
+        """Navigate Chrome to a URL, reusing an already-open tab for the same site by default."""
+        if blocked := await self._guard(
+            "browser_navigate",
+            {"url": url, "new_tab": new_tab, "pin": bool(pin), "reuse_existing": bool(reuse_existing)},
+        ):
             return blocked
 
         async def _maybe_pin(nav_res: dict[str, Any]) -> dict[str, Any]:
@@ -2144,16 +2153,80 @@ class WindowsActions:
                     nav_res["detail"] = f"{nav_res.get('detail', '')} ({pin_res['detail']})".strip()
             return nav_res
 
+        def _extract_site_match_terms(raw_url: str) -> list[str]:
+            from urllib.parse import urlparse
+
+            parsed = urlparse(raw_url)
+            host = (parsed.hostname or "").lower()
+            path = (parsed.path or "").lower()
+            if host == "mail.google.com":
+                return ["gmail", "mail.google"]
+            if host == "docs.google.com":
+                if "/spreadsheets" in path:
+                    return ["google sheets", "sheets"]
+                if "/document" in path:
+                    return ["google docs", "docs"]
+            if host == "gemini.google.com":
+                return ["gemini"]
+            if host.endswith("trello.com"):
+                return ["trello"]
+            if host.endswith("jibble.io"):
+                return ["jibble"]
+            for prefix in ("www.", "web.", "app.", "m."):
+                if host.startswith(prefix):
+                    host = host[len(prefix):]
+                    break
+            stem = host.split(".")[0] if "." in host else host
+            return [stem] if len(stem) >= 3 else ([host] if host else [])
+
+        target_url = url.strip()
+        if "://" not in target_url and not target_url.lower().startswith(("about:", "chrome:", "edge:", "file:", "data:")):
+            target_url = f"https://{target_url}"
+        is_internal_scheme = target_url.lower().startswith(("chrome://", "edge://", "about:", "file://"))
+
+        if reuse_existing and not is_internal_scheme:
+            terms = _extract_site_match_terms(target_url)
+            # 1. Try CDP tab list first if active
+            cdp_tabs = await self.chrome.list_tabs()
+            if cdp_tabs.get("status") == "ok":
+                for tab in cdp_tabs.get("tabs", []):
+                    t_url = str(tab.get("url", "")).lower()
+                    t_title = str(tab.get("title", "")).lower()
+                    if any(term in t_url or term in t_title for term in terms):
+                        sw = await self.chrome.switch_tab(str(tab["index"]))
+                        if sw.get("status") == "ok":
+                            self.registry.clear()
+                            sw["reused_tab"] = True
+                            return await _maybe_pin(sw)
+            else:
+                # 2. Fall back to UIA Chrome tab strip without opening a duplicate tab
+                brought = await asyncio.to_thread(_bring_window_to_front, "Google Chrome")
+                if brought:
+                    tabs = await asyncio.to_thread(get_chrome_tabs_uia, 50)
+                    matched_tab = next(
+                        (t for t in tabs if any(term in str(t.get("title", "")).lower() for term in terms)),
+                        None,
+                    )
+                    if matched_tab is not None:
+                        if not matched_tab.get("selected"):
+                            tx, ty = int(matched_tab["x"]), int(matched_tab["y"])
+                            self._notify_click(tx, ty)
+                            await asyncio.to_thread(_human_click, tx, ty, 1, "left", True)
+                            await asyncio.sleep(0.0 if os.getenv("PYTEST_CURRENT_TEST") else 0.2)
+                        self.registry.clear()
+                        active_win = await asyncio.to_thread(_get_target_window_title)
+                        return await _maybe_pin({
+                            "status": "ok",
+                            "reused_tab": True,
+                            "window": active_win or matched_tab.get("title", ""),
+                            "detail": f"Switched to already-open Chrome tab '{matched_tab['title']}'.",
+                        })
+
         res = await self.chrome.navigate(url, new_tab=new_tab)
         if res.get("status") == "ok":
             self.registry.clear()
             return await _maybe_pin(res)
 
-        target_url = url.strip()
-        if "://" not in target_url and not target_url.lower().startswith(("about:", "chrome:", "edge:", "file:", "data:")):
-            target_url = f"https://{target_url}"
-
-        is_internal_scheme = target_url.lower().startswith(("chrome://", "edge://", "about:", "file://"))
         initial_title = await asyncio.to_thread(_get_target_window_title)
         initial_thumb = await asyncio.to_thread(_capture_viewport_thumb)
 
@@ -2245,7 +2318,7 @@ class WindowsActions:
         if "chrome" not in fg_title.lower():
             await asyncio.to_thread(_bring_window_to_front, "Google Chrome")
             await asyncio.sleep(0.15)
-        fallback = await self.get_screen_and_ui(include_screenshot=False)
+        fallback = await self.get_screen_and_ui(include_screenshot=True)
         if fallback.get("status") == "ok":
             fallback["cdp_active"] = False
             fallback["detail"] = "Chrome CDP off; returned UIA+OCR controls (use click_element/type_into_element or click_text/type_into_text)."

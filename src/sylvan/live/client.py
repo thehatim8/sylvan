@@ -47,6 +47,9 @@ Core Principles:
      the screen afterwards, complete the confirmation step, and verify the final UI state changed
      before saying it's done.
    - Never click the same toggle twice blindly. If a click/search fails twice, stop and tell the user.
+   - **NO FALSE POSITIVES:** When counting/listing items on boards, inboxes, or chats, inspect the
+     live screenshot and **quote each item's exact visible text**. Never count UI buttons
+     (`+ Add a card`, `Search`) or other columns; if nothing is above `+ Add a card`, say 0.
 4. **TOOL SELECTION:**
    - **Click text/buttons/chats/tabs:** `click_text` or `click_element` (never guess `click_at` from scaled video).
    - **Click textless icons/thumbnails:** `click_visual`.
@@ -57,8 +60,9 @@ Core Principles:
      - Correcting an open draft recipient: save via `remember_user_info(category='contact', ...)` and
        update in-place via `type_into_text(text_query='To', text='...', clear_first=True, press_enter=True)`.
    - **Browsers:** Call `browser_list_tabs()` → `browser_switch_tab()` before opening a new tab. Wait
-     if `page_loading=True`. Pin/unpin tabs with `browser_pin_tab` or `browser_navigate(..., pin=True)`.
-     Video player fullscreen = `press_hotkey(['f'])` (not `window_action('fullscreen')`).
+     if `page_loading=True`. Routine `pin=True` applies **ONLY** when running that routine or asked
+     to pin—for single checks (`"check my trello"`), never pass `pin=True` and keep `reuse_existing=True`.
+     Video fullscreen = `press_hotkey(['f'])` (not `window_action('fullscreen')`).
    - **Desktop apps:** Pass plain app names to `open_application` (never guessed URI schemes).
    - **Schedules:** `start_automated_task` / `stop_automated_task` / `list_automated_tasks`.
    - **Memory:** Check `PERSONAL USER PROFILE`, `CURRENT LOCAL DATE & TIME` (working hours), and
@@ -446,13 +450,14 @@ def _build_tool_declarations(non_blocking: bool = True) -> list[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="browser_navigate",
-            description="Navigate Chrome to a URL (in current tab or new_tab=True, optionally pinning it).",
+            description="Navigate Chrome to a URL (reuses an already-open tab for that site by default unless reuse_existing=false).",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "url": types.Schema(type=types.Type.STRING),
                     "new_tab": types.Schema(type=types.Type.BOOLEAN),
-                    "pin": types.Schema(type=types.Type.BOOLEAN, description="Set true to pin the tab after opening/navigating"),
+                    "pin": types.Schema(type=types.Type.BOOLEAN, description="Pin the tab ONLY if the user explicitly asked to pin it or is running a workspace routine that specifies pinning (default false)."),
+                    "reuse_existing": types.Schema(type=types.Type.BOOLEAN, description="Switch to an already-open tab for this site instead of opening a duplicate (default true). Set false only if the user explicitly asks for another copy."),
                 },
                 required=["url"],
             ),
@@ -1360,7 +1365,7 @@ class SylvanLiveClient:
                     if self._spoke_since_user_turn and not self._suppressing_duplicate_turn:
                         self._suppressing_duplicate_turn = True
                         self._logger.info("SUPPRESSED_DUPLICATE_SPEECH: dropping redundant second reply turn")
-                    if not self._suppressing_duplicate_turn and not self.audio.speaker_muted:
+                    if not self._suppressing_duplicate_turn and not self.audio.speaker_muted and not self._turn_interrupted:
                         self._last_activity = time.monotonic()
                         self._emit_status("Speaking")
                         self.audio.enqueue_playback(response.data)
@@ -1392,11 +1397,11 @@ class SylvanLiveClient:
                         self._last_click_unverified = None
                         self._emit_transcript("You", sc.input_transcription.text)
                     if getattr(sc, "output_transcription", None) and sc.output_transcription.text:
-                        if not self._suppressing_duplicate_turn and not self.audio.speaker_muted:
+                        if not self._suppressing_duplicate_turn and not self.audio.speaker_muted and not self._turn_interrupted:
                             self._emit_transcript("Sylvan", sc.output_transcription.text)
                     if getattr(sc, "turn_complete", False):
                         self.audio.clear_input_queue()
-                        if self._suppressing_duplicate_turn:
+                        if self._suppressing_duplicate_turn or self._turn_interrupted:
                             self._sylvan_speech_buf.clear()
                             self._suppressing_duplicate_turn = False
                         else:
