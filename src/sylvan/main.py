@@ -30,6 +30,7 @@ from sylvan.ui.click_overlay import ClickRippleOverlay
 from sylvan.ui.hud import ProfileEditorDialog, SettingsDialog, SylvanHUD
 from sylvan.ui.toast import ApprovalToast
 from sylvan.windows.actions import WindowsActions
+from sylvan.windows.startup import is_start_with_windows_enabled, set_start_with_windows
 
 
 class SylvanApp:
@@ -109,6 +110,9 @@ class SylvanApp:
             turbo_mode=turbo,
         )
         self.live.config = self.config
+        if getattr(sys, "frozen", False) and s.value("start_with_windows", None) is None:
+            if set_start_with_windows(True):
+                s.setValue("start_with_windows", True)
 
     def open_settings(self) -> None:
         """Open the compact Settings window for voice preview/selection and preferences."""
@@ -173,6 +177,7 @@ class SylvanApp:
             current_corner=self.hud._corner,
             on_preview_voice=_preview,
             current_orb_style=self.hud._orb_style,
+            current_start_with_windows=is_start_with_windows_enabled(),
             on_open_profile=_open_profile,
             on_clear_profile=_clear_profile,
         )
@@ -188,6 +193,7 @@ class SylvanApp:
         interval = float(values["watch_interval_seconds"])  # type: ignore[arg-type]
         corner = str(values["corner"])
         orb_style = str(values.get("orb_style", "enhanced"))
+        start_with_windows = bool(values.get("start_with_windows", False))
 
         need_restart = (voice != self.live.voice_name) or (thinking != self.live.thinking_level)
 
@@ -196,6 +202,8 @@ class SylvanApp:
         s.setValue("thinking_level", thinking)
         s.setValue("watch_screen", watch)
         s.setValue("watch_interval_seconds", interval)
+        s.setValue("start_with_windows", start_with_windows)
+        set_start_with_windows(start_with_windows)
 
         self.live.voice_name = voice
         self.live.thinking_level = thinking

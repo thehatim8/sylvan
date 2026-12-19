@@ -1230,6 +1230,7 @@ class SettingsDialog(QDialog):
         current_corner: str,
         on_preview_voice: Callable[[str, Callable[[Optional[str]], None]], None],
         current_orb_style: str = "ferrofluid",
+        current_start_with_windows: bool = False,
         on_open_profile: Optional[Callable[[], None]] = None,
         on_clear_profile: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
@@ -1368,6 +1369,11 @@ class SettingsDialog(QDialog):
             self._orb_style_combo.setCurrentIndex(s_idx)
         form.addRow("Orb Style", self._orb_style_combo)
 
+        # Start with Windows
+        self._startup_check = QCheckBox("Start Sylvan automatically with Windows")
+        self._startup_check.setChecked(bool(current_start_with_windows))
+        form.addRow("Startup", self._startup_check)
+
         # Personal User Profile actions
         if on_open_profile or on_clear_profile:
             prof_row = QHBoxLayout()
@@ -1439,6 +1445,7 @@ class SettingsDialog(QDialog):
             "watch_interval_seconds": float(self._interval_spin.value()),
             "corner": str(self._corner_combo.currentData() or "top-left"),
             "orb_style": str(self._orb_style_combo.currentData() or "ferrofluid"),
+            "start_with_windows": bool(self._startup_check.isChecked()),
         }
 
 

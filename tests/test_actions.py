@@ -1838,3 +1838,53 @@ def test_proxy_config_has_auth_and_build_genai_client():
     client = cfg_proxy.build_genai_client()
     assert client._api_client._http_options.base_url == "https://sylvan-proxy.example.workers.dev/"
     assert client._api_client._http_options.headers["X-Sylvan-Token"] == "tok-123"
+
+
+def test_windows_startup_helper_command_and_registry(monkeypatch, tmp_path):
+    import sys
+    import types
+    from sylvan.windows import startup
+
+    # 1. Frozen .exe mode
+    fake_exe = tmp_path / "Sylvan.exe"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+    assert startup.get_startup_command() == f'"{fake_exe.resolve()}"'
+
+    # 2. Dev pythonw.exe mode
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    py_exe = tmp_path / "python.exe"
+    pyw_exe = tmp_path / "pythonw.exe"
+    py_exe.write_text("", encoding="utf-8")
+    pyw_exe.write_text("", encoding="utf-8")
+    monkeypatch.setattr(sys, "executable", str(py_exe))
+    assert startup.get_startup_command() == f'"{pyw_exe.resolve()}" -m sylvan.main'
+
+    # 3. Mocked winreg set/check/remove
+    store = {}
+
+    class _FakeKey:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake_winreg = types.SimpleNamespace(
+        HKEY_CURRENT_USER="HKCU",
+        KEY_READ=1,
+        KEY_SET_VALUE=2,
+        REG_SZ=1,
+        OpenKey=lambda *args: _FakeKey(),
+        SetValueEx=lambda _k, name, _res, _t, val: store.__setitem__(name, val),
+        QueryValueEx=lambda _k, name: (store[name], 1) if name in store else (_ for _ in ()).throw(FileNotFoundError()),
+        DeleteValue=lambda _k, name: store.pop(name) if name in store else (_ for _ in ()).throw(FileNotFoundError()),
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    assert startup.is_start_with_windows_enabled() is False
+    assert startup.set_start_with_windows(True) is True
+    assert startup.is_start_with_windows_enabled() is True
+    assert startup.set_start_with_windows(False) is True
+    assert startup.is_start_with_windows_enabled() is False
