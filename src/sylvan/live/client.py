@@ -1574,36 +1574,44 @@ class SylvanLiveClient:
         self._emit_status("Connecting...")
         self._logger.info("=== NEW SYLVAN SESSION ===")
         loop = asyncio.get_running_loop()
-        self.audio.start(loop)
-        if self.audio.mic_error:
-            self._logger.warning("MIC_OPEN_FALLBACK: %s", self.audio.mic_error)
-            self._emit_transcript("System", "Mic unavailable — text mode active.")
+        audio_task: Optional[asyncio.Task[Any]] = asyncio.create_task(
+            asyncio.to_thread(self.audio.start, loop)
+        )
+        audio_checked = False
         watchdog = asyncio.create_task(self._idle_watchdog_loop())
-        self._active_tasks = [watchdog]
+        self._active_tasks = [watchdog, audio_task]
 
         try:
             while not self._stop_event.is_set() and not self.safety.is_killed():
                 live_config = self._build_live_config(thinking_level, use_non_blocking)
+                ctx = client.aio.live.connect(
+                    model=self.config.model_id,
+                    config=live_config,
+                )
+                session = None
                 try:
-                    async with client.aio.live.connect(
-                        model=self.config.model_id,
-                        config=live_config,
-                    ) as session:
-                        self._session = session
-                        self._connected_event.set()
-                        self._emit_status("Listening")
-                        tasks = [
-                            asyncio.create_task(self._send_audio_loop(session)),
-                            asyncio.create_task(self._watch_screen_loop(session)),
-                            asyncio.create_task(self._receive_loop(session)),
-                        ]
-                        self._active_tasks = [watchdog, *tasks]
-                        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                        for task in pending:
-                            task.cancel()
-                        for task in done:
-                            if not task.cancelled() and task.exception():
-                                raise task.exception()  # type: ignore[misc]
+                    session = await asyncio.wait_for(ctx.__aenter__(), timeout=10.0)
+                    if not audio_checked and audio_task is not None:
+                        await audio_task
+                        audio_checked = True
+                        if self.audio.mic_error:
+                            self._logger.warning("MIC_OPEN_FALLBACK: %s", self.audio.mic_error)
+                            self._emit_transcript("System", "Mic unavailable — text mode active.")
+                    self._session = session
+                    self._connected_event.set()
+                    self._emit_status("Listening")
+                    tasks = [
+                        asyncio.create_task(self._send_audio_loop(session)),
+                        asyncio.create_task(self._watch_screen_loop(session)),
+                        asyncio.create_task(self._receive_loop(session)),
+                    ]
+                    self._active_tasks = [watchdog, *tasks]
+                    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for task in pending:
+                        task.cancel()
+                    for task in done:
+                        if not task.cancelled() and task.exception():
+                            raise task.exception()  # type: ignore[misc]
                 except Exception as exc:
                     if self._stop_event.is_set() or self.safety.is_killed():
                         break
@@ -1615,8 +1623,14 @@ class SylvanLiveClient:
                     self._acting = False
                     self._last_tool_sig = None
                     self._pending_screen = None
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.3)
                     continue
+                finally:
+                    if session is not None:
+                        try:
+                            await ctx.__aexit__(None, None, None)
+                        except Exception:
+                            pass
 
                 if not self._stop_event.is_set() and not self.safety.is_killed():
                     self._logger.info("SESSION_KEEPALIVE_RECONNECT")
@@ -1627,6 +1641,8 @@ class SylvanLiveClient:
                     self._pending_screen = None
                     await asyncio.sleep(0.2)
         finally:
+            if audio_task is not None and not audio_task.done():
+                audio_task.cancel()
             self._active_tasks.clear()
             watchdog.cancel()
             self._connected_event.clear()

@@ -1888,3 +1888,53 @@ def test_windows_startup_helper_command_and_registry(monkeypatch, tmp_path):
     assert startup.is_start_with_windows_enabled() is True
     assert startup.set_start_with_windows(False) is True
     assert startup.is_start_with_windows_enabled() is False
+
+
+@pytest.mark.asyncio
+async def test_live_client_run_overlaps_audio_start_and_recovers_from_connect_error(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from sylvan.audio.stream import AudioEngine
+    from sylvan.live.client import SylvanLiveClient
+
+    events = []
+    audio = AudioEngine()
+    monkeypatch.setattr(audio, "start", lambda _loop: events.append("audio_start"))
+    monkeypatch.setattr(audio, "stop", lambda: events.append("audio_stop"))
+
+    attempts = {"count": 0}
+
+    class _FakeSession:
+        async def receive(self):
+            if False:
+                yield None
+
+    class _FakeConnectCtx:
+        async def __aenter__(self):
+            attempts["count"] += 1
+            events.append(f"connect_{attempts['count']}")
+            if attempts["count"] == 1:
+                raise asyncio.TimeoutError("stalled handshake")
+            return _FakeSession()
+
+        async def __aexit__(self, *args):
+            return False
+
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(live=SimpleNamespace(connect=lambda **_kw: _FakeConnectCtx()))
+    )
+    cfg = SylvanConfig(api_key="dummy-key")
+    monkeypatch.setattr(SylvanConfig, "build_genai_client", lambda *_a, **_kw: fake_client)
+
+    actions = WindowsActions(safety=SafetyPolicy(), config=cfg)
+    client = SylvanLiveClient(config=cfg, safety=SafetyPolicy(), audio=audio, actions=actions)
+
+    async def _fake_watch(_s):
+        client._stop_event.set()
+
+    monkeypatch.setattr(client, "_watch_screen_loop", _fake_watch)
+    await client.run()
+
+    assert attempts["count"] == 2
+    assert "audio_start" in events
+    assert "audio_stop" in events
