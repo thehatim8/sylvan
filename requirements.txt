@@ -1,0 +1,15 @@
+google-genai>=1.0.0
+PySide6>=6.7.0
+qasync>=0.27.0
+sounddevice>=0.4.6
+numpy>=1.26.0
+mss>=9.0.1
+Pillow>=10.0.0
+uiautomation>=2.0.20
+pyautogui>=0.9.54
+pynput>=1.7.7
+python-dotenv>=1.0.1
+winocr>=0.0.15
+playwright>=1.45.0
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
