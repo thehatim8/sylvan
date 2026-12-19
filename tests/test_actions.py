@@ -396,6 +396,7 @@ async def test_browser_list_and_switch_tab_uia_fallback(monkeypatch):
     monkeypatch.setattr(actions.chrome, "list_tabs", _fake_list)
     monkeypatch.setattr(actions.chrome, "switch_tab", _fake_switch)
     monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _t: "Google Chrome")
+    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: "Google Chrome")
     monkeypatch.setattr("sylvan.windows.actions.get_chrome_tabs_uia", lambda *_a, **_kw: [])
     monkeypatch.setattr(
         "sylvan.windows.actions.get_active_window_summary",
@@ -713,6 +714,7 @@ async def test_browser_navigate_preserves_chrome_internal_scheme(monkeypatch):
     pressed = []
     monkeypatch.setattr(actions.chrome, "navigate", _fake_cdp_err)
     monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _t: "Google Chrome")
+    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: "Google Chrome")
     monkeypatch.setattr("sylvan.windows.actions.get_chrome_tabs_uia", lambda *_a, **_kw: [])
     monkeypatch.setattr("sylvan.windows.actions._paste_preserving_clipboard", lambda txt: pasted.append(txt))
     monkeypatch.setattr("pyautogui.hotkey", lambda *keys: hotkeys.append(keys))
@@ -1092,6 +1094,7 @@ async def test_browser_navigate_waits_for_page_ready_and_clears_registry(monkeyp
 
     monkeypatch.setattr(actions.chrome, "navigate", _fake_cdp_err)
     monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _t: "Google Chrome")
+    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: "Google Chrome")
     monkeypatch.setattr("sylvan.windows.actions._paste_preserving_clipboard", lambda _txt: None)
     monkeypatch.setattr("pyautogui.hotkey", lambda *_keys: None)
     monkeypatch.setattr("pyautogui.press", lambda _key: None)
@@ -1571,6 +1574,7 @@ async def test_browser_pin_tab_pins_unpins_and_is_idempotent(monkeypatch):
 
     actions = WindowsActions(safety=safety, config=SylvanConfig(api_key="dummy"))
     monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _t: "Google Chrome")
+    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: "Google Chrome")
     monkeypatch.setattr("time.sleep", lambda _s: None)
 
     sample_tabs = [
@@ -2128,3 +2132,46 @@ async def test_browser_pin_tab_uia_hit(monkeypatch):
     assert res["status"] == "ok"
     assert res["pinned"] is True
     assert clicks == [(300, 20, "right"), (340, 210, "left")]
+
+
+@pytest.mark.asyncio
+async def test_activate_and_focus_starts_when_idle_and_never_idles_when_active():
+    import asyncio
+    from types import SimpleNamespace
+    from sylvan.main import SylvanApp
+
+    focused = []
+    started = []
+
+    app = SylvanApp.__new__(SylvanApp)
+    app.config = SylvanConfig(api_key="dummy-key")
+    app._session_task = None
+    app.hud = SimpleNamespace(
+        focus_input=lambda: focused.append(True),
+        set_transcript=lambda *_a: None,
+    )
+
+    async def _fake_run():
+        started.append(True)
+        await asyncio.sleep(0.2)
+
+    app._run_session = _fake_run
+
+    # 1. When idle: starts session and focuses chatbox
+    app.activate_and_focus()
+    assert app._session_task is not None
+    assert not app._session_task.done()
+    assert len(focused) == 1
+
+    # 2. When already active: does NOT cancel/idle session, still focuses chatbox
+    first_task = app._session_task
+    app.activate_and_focus()
+    assert app._session_task is first_task
+    assert not app._session_task.done()
+    assert len(focused) == 2
+
+    first_task.cancel()
+    try:
+        await first_task
+    except asyncio.CancelledError:
+        pass

@@ -277,6 +277,15 @@ class SylvanApp:
         self.hud.set_transcript("You", text)
         asyncio.create_task(self.live.send_text(text))
 
+    def activate_and_focus(self) -> None:
+        """Activate Sylvan if idle (never idle an active session) and focus the chatbox."""
+        if self._session_task is None or self._session_task.done():
+            if not self.config.has_auth() or (not self.config.proxy_url and self.config.api_key == "your_api_key_here"):
+                self.hud.set_transcript("System", "Set GEMINI_API_KEY or SYLVAN_PROXY_URL in .env first.")
+                return
+            self._session_task = asyncio.create_task(self._run_session())
+        self.hud.focus_input()
+
     def toggle_session(self, focus_if_muted: bool = True) -> None:
         """Start or stop the active Gemini Live session."""
         if self._session_task is not None and not self._session_task.done():
@@ -318,9 +327,9 @@ class SylvanApp:
             self.toast.force_block()
 
     def start_hotkeys(self) -> None:
-        """Register global Alt+Space, Ctrl+Alt+X, and Esc interrupt hotkeys."""
+        """Register global Ctrl+Space (activate & focus chat), Ctrl+Alt+X (kill), and Esc (interrupt) hotkeys."""
         self._hotkeys = keyboard.GlobalHotKeys({
-            "<alt>+<space>": lambda: self.loop.call_soon_threadsafe(self.toggle_session),
+            "<ctrl>+<space>": lambda: self.loop.call_soon_threadsafe(self.activate_and_focus),
             "<ctrl>+<alt>+x": lambda: self.loop.call_soon_threadsafe(self.trigger_kill_switch),
             "<esc>": lambda: self.loop.call_soon_threadsafe(self._on_escape_pressed),
         })

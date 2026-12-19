@@ -1529,6 +1529,7 @@ class SylvanHUD(QWidget):
         self._errors: list[str] = []
 
         self._drag_offset: Optional[QPoint] = None
+        self._drag_press_pos: Optional[QPoint] = None
         self._dragging = False
         self._current_status = "Idle"
         self._history: list[tuple[str, str]] = []
@@ -1552,6 +1553,11 @@ class SylvanHUD(QWidget):
         self._feed_hide_timer.setSingleShot(True)
         self._feed_hide_timer.setInterval(1800)
         self._feed_hide_timer.timeout.connect(self._hide_feed)
+
+        self._drag_hold_timer = QTimer(self)
+        self._drag_hold_timer.setSingleShot(True)
+        self._drag_hold_timer.setInterval(350)
+        self._drag_hold_timer.timeout.connect(self._begin_orb_drag)
 
         self._outer = QHBoxLayout(self)
         self._outer.setContentsMargins(10, 10, 10, 10)
@@ -1619,6 +1625,13 @@ class SylvanHUD(QWidget):
                 background: transparent;
                 padding: 0 2px;
             }
+            QLabel#shortcutsHint {
+                font-size: 10px;
+                color: rgba(148, 163, 184, 185);
+                border: none;
+                background: transparent;
+                padding: 2px 2px 0 2px;
+            }
             QLineEdit {
                 background-color: rgba(255, 255, 255, 14);
                 color: #f8fafc;
@@ -1685,7 +1698,7 @@ class SylvanHUD(QWidget):
 
         self._start_btn = QPushButton("Start")
         self._start_btn.setObjectName("primaryBtn")
-        self._start_btn.setToolTip("Start / Stop session (Alt+Space)")
+        self._start_btn.setToolTip("Start / Pause session (Ctrl+Space activates & focuses chat)")
         self._start_btn.clicked.connect(lambda _=False: self._on_toggle_session())
         top_row.addWidget(self._start_btn)
 
@@ -1741,10 +1754,14 @@ class SylvanHUD(QWidget):
         self._input.installEventFilter(self)
         panel_layout.addWidget(self._input)
 
-        self._transcript_label = QLabel("Ready · Alt+Space")
+        self._transcript_label = QLabel("Ready · Ctrl+Space")
         self._transcript_label.setObjectName("transcript")
         self._transcript_label.setWordWrap(True)
         panel_layout.addWidget(self._transcript_label)
+
+        self._shortcuts_label = QLabel("Ctrl+Space Chat  ·  Esc Interrupt  ·  Ctrl+Alt+X Kill")
+        self._shortcuts_label.setObjectName("shortcutsHint")
+        panel_layout.addWidget(self._shortcuts_label)
 
         self._panel.hide()
         self._feed_widget.installEventFilter(self)
@@ -1962,32 +1979,59 @@ class SylvanHUD(QWidget):
                 self._expand()
                 return False
             if etype == event.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
-                self._dragging = True
-                self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-                self._orb.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
-                if self._expanded:
-                    self._expanded = False
-                    self._panel.hide()
-                    self.adjustSize()
-                self._feed_widget.hide()
+                self._drag_press_pos = event.globalPosition().toPoint()
+                self._drag_hold_timer.start()
                 return True
-            if etype == event.Type.MouseMove and self._dragging and self._drag_offset is not None:
-                self.move(event.globalPosition().toPoint() - self._drag_offset)
-                return True
-            if etype == event.Type.MouseButtonRelease and self._dragging:
-                self._dragging = False
-                self._drag_offset = None
-                self._orb.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
-                self._snap_to_nearest_corner()
-                return True
+            if etype == event.Type.MouseMove:
+                if self._dragging and self._drag_offset is not None:
+                    self.move(event.globalPosition().toPoint() - self._drag_offset)
+                    return True
+                return False
+            if etype == event.Type.MouseButtonRelease:
+                self._drag_hold_timer.stop()
+                self._drag_press_pos = None
+                if self._dragging:
+                    self._dragging = False
+                    self._drag_offset = None
+                    self._orb.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
+                    self._snap_to_nearest_corner()
+                    return True
+                return False
         return super().eventFilter(watched, event)
+
+    def _begin_orb_drag(self) -> None:
+        """Unlock dragging after press-and-hold, keeping the orb pinned under the cursor."""
+        if not (QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
+            self._drag_press_pos = None
+            return
+        cursor_pos = QCursor.pos()
+        orb_global_before = self._orb.mapToGlobal(QPoint(0, 0))
+        self.setUpdatesEnabled(False)
+        try:
+            self._expanded = False
+            self._panel.hide()
+            self._feed_widget.hide()
+            self._outer.activate()
+            collapsed = self.sizeHint()
+            self.resize(collapsed)
+            self._outer.activate()
+            # Shift the collapsed window so the orb stays at the exact same screen pixel
+            orb_global_after = self._orb.mapToGlobal(QPoint(0, 0))
+            delta = orb_global_before - orb_global_after
+            if not delta.isNull():
+                self.move(self.pos() + delta)
+            self._drag_offset = cursor_pos - self.frameGeometry().topLeft()
+            self._dragging = True
+            self._orb.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+        finally:
+            self.setUpdatesEnabled(True)
 
     def _snap_to_nearest_corner(self) -> None:
         screen = QGuiApplication.primaryScreen()
         if screen is None:
             return
         avail = screen.availableGeometry()
-        center = self.frameGeometry().center()
+        center = self._orb.mapToGlobal(self._orb.rect().center())
         horiz = "left" if center.x() < avail.center().x() else "right"
         vert = "top" if center.y() < avail.center().y() else "bottom"
         self.set_corner(f"{vert}-{horiz}")

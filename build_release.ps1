@@ -47,7 +47,7 @@ Sylvan Desktop Copilot (Windows)
 ================================
 
 1. Double-click Sylvan.exe to launch the floating orb.
-2. Press Alt+Space (or click the orb) to start/stop listening.
+2. Press Ctrl+Space to activate Sylvan and focus the chatbox (or click the orb).
 3. Press Esc anytime to interrupt Sylvan while it is acting or speaking.
 4. Press Ctrl+Alt+X for the emergency kill switch.
 "@ | Set-Content -Path "$outDir\README_RUN.txt" -Encoding UTF8
