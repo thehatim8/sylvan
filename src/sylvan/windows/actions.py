@@ -2024,25 +2024,42 @@ class WindowsActions:
         x, y = int(target_tab["x"]), int(target_tab["y"])
         self._notify_click(x, y)
         await asyncio.to_thread(_human_click, x, y, 1, "right", True)
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.0 if os.getenv("PYTEST_CURRENT_TEST") else 0.30)
 
         wanted = ("pin",) if want_pin else ("unpin",)
         menu_hit = await asyncio.to_thread(find_menu_item_uia, wanted)
+        if menu_hit is None and not os.getenv("PYTEST_CURRENT_TEST"):
+            await asyncio.sleep(0.15)
+            menu_hit = await asyncio.to_thread(find_menu_item_uia, wanted)
         if menu_hit is None:
             raw_img = await asyncio.to_thread(grab_raw_screen)
             if raw_img is not None and hasattr(raw_img, "crop"):
-                left = max(0, x - 40)
+                left = max(0, x - 340)
                 top = max(0, y)
-                right = min(raw_img.width, x + 320)
-                bottom = min(raw_img.height, y + 480)
+                right = min(raw_img.width, x + 340)
+                bottom = min(raw_img.height, y + 560)
                 if right > left + 20 and bottom > top + 20:
                     cropped = raw_img.crop((left, top, right, bottom))
                     ocr_hit = await asyncio.to_thread(find_text_in_image, cropped, wanted[0], 0)
+                    scale = 1
+                    if ocr_hit is None and hasattr(cropped, "resize"):
+                        try:
+                            from PIL import Image
+
+                            upscaled = cropped.resize(
+                                (cropped.width * 2, cropped.height * 2),
+                                Image.Resampling.BICUBIC,
+                            )
+                            ocr_hit = await asyncio.to_thread(find_text_in_image, upscaled, wanted[0], 0)
+                            if ocr_hit is not None:
+                                scale = 2
+                        except Exception:
+                            pass
                     if ocr_hit is not None:
                         menu_hit = {
                             "name": ocr_hit.get("name", wanted[0]),
-                            "x": left + int(ocr_hit["x"]),
-                            "y": top + int(ocr_hit["y"]),
+                            "x": left + int(ocr_hit["x"] / scale),
+                            "y": top + int(ocr_hit["y"] / scale),
                         }
 
         if menu_hit is None:

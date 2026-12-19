@@ -2065,3 +2065,66 @@ async def test_auto_see_skips_sylvanhud_window_title(monkeypatch):
     res = await client._dispatch_tool("focus_window", {"title_substring": "WhatsApp"})
     assert res["status"] == "ok"
     assert res["window"] == "WhatsApp"
+
+
+@pytest.mark.asyncio
+async def test_browser_pin_tab_symmetric_left_crop_and_upscaled_ocr(monkeypatch):
+    from PIL import Image
+
+    clicks = []
+    ocr_calls = []
+
+    monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _q: "Google Chrome")
+    monkeypatch.setattr(
+        "sylvan.windows.actions.get_chrome_tabs_uia",
+        lambda _m=50: [{"index": 1, "title": "Google Gemini", "x": 1850, "y": 20, "selected": True, "pinned": False}],
+    )
+    monkeypatch.setattr("sylvan.windows.actions.find_menu_item_uia", lambda _labels: None)
+    monkeypatch.setattr(
+        "sylvan.windows.actions._human_click",
+        lambda x, y, c, btn, _ret: clicks.append((x, y, btn)),
+    )
+    monkeypatch.setattr(
+        "sylvan.windows.actions.grab_raw_screen",
+        lambda: Image.new("RGB", (1920, 1080), "white"),
+    )
+
+    def _fake_find_text(img, query, _y=0):
+        ocr_calls.append((img.width, img.height, query))
+        # Miss on 1x crop, succeed on 2x upscaled crop
+        if len(ocr_calls) == 1:
+            return None
+        return {"name": "Pin", "x": 200, "y": 300}
+
+    monkeypatch.setattr("sylvan.windows.actions.find_text_in_image", _fake_find_text)
+
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
+    res = await actions.browser_pin_tab(query="", pinned=True)
+    assert res["status"] == "ok"
+    assert res["pinned"] is True
+    # Symmetric crop around x=1850 -> left = 1850 - 340 = 1510, right = 1920 -> width 410
+    assert ocr_calls[0] == (410, 560, "pin")
+    assert ocr_calls[1] == (820, 1120, "pin")
+    # 2x coordinate mapping: left + 200/2 = 1610, top(20) + 300/2 = 170
+    assert clicks == [(1850, 20, "right"), (1610, 170, "left")]
+
+
+@pytest.mark.asyncio
+async def test_browser_pin_tab_uia_hit(monkeypatch):
+    clicks = []
+    monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _q: "Google Chrome")
+    monkeypatch.setattr(
+        "sylvan.windows.actions.get_chrome_tabs_uia",
+        lambda _m=50: [{"index": 1, "title": "Gmail", "x": 300, "y": 20, "selected": True, "pinned": False}],
+    )
+    monkeypatch.setattr("sylvan.windows.actions.find_menu_item_uia", lambda _labels: {"name": "Pin", "x": 340, "y": 210})
+    monkeypatch.setattr(
+        "sylvan.windows.actions._human_click",
+        lambda x, y, c, btn, _ret: clicks.append((x, y, btn)),
+    )
+
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
+    res = await actions.browser_pin_tab(query="Gmail", pinned=True)
+    assert res["status"] == "ok"
+    assert res["pinned"] is True
+    assert clicks == [(300, 20, "right"), (340, 210, "left")]

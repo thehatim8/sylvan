@@ -282,7 +282,7 @@ def get_chrome_tabs_uia(max_tabs: int = 50) -> list[dict[str, Any]]:
                     name = (getattr(node, "Name", "") or "").strip()
                     rect = getattr(node, "BoundingRectangle", None)
                     if name and rect and rect.width() > 0 and rect.height() > 0:
-                        cx = int((rect.left + rect.right) / 2)
+                        cx = int(rect.left + max(10, min(rect.width() * 0.4, rect.width() - 10)))
                         cy = int((rect.top + rect.bottom) / 2)
                         if v_left <= cx < v_right and v_top <= cy < v_bottom:
                             low_name = name.lower()
@@ -331,20 +331,54 @@ def find_menu_item_uia(labels: tuple[str, ...]) -> Optional[dict[str, Any]]:
                 return None
             queue: deque[tuple[Any, int]] = deque()
             try:
-                for child in root.GetChildren():
+                fg = auto.GetForegroundControl()
+                if fg:
+                    queue.append((fg, 0))
+            except Exception:
+                pass
+            try:
+                focused = auto.GetFocusedControl()
+                if focused:
+                    parent = focused.GetParentControl()
+                    if parent and getattr(parent, "ControlTypeName", "") in ("MenuControl", "PaneControl"):
+                        queue.append((parent, 0))
+                    queue.append((focused, 0))
+            except Exception:
+                pass
+            try:
+                top_children = list(root.GetChildren())
+                # Prioritize MenuControl and Chrome popup PaneControls before general WindowControls
+                def _priority(ctrl: Any) -> int:
+                    ct = getattr(ctrl, "ControlTypeName", "")
+                    cname = getattr(ctrl, "ClassName", "") or ""
+                    if ct == "MenuControl":
+                        return 0
+                    if ct == "PaneControl" and (cname.startswith("Chrome_WidgetWin") or not getattr(ctrl, "Name", "")):
+                        return 1
+                    if ct == "PaneControl":
+                        return 2
+                    return 3
+
+                top_children.sort(key=_priority)
+                for child in top_children:
                     ctype = getattr(child, "ControlTypeName", "")
                     if ctype in ("MenuControl", "PaneControl", "WindowControl"):
                         queue.append((child, 0))
             except Exception:
                 return None
-            while queue:
+
+            visited_count = 0
+            while queue and visited_count < 600:
                 node, depth = queue.popleft()
-                if depth > 5:
+                visited_count += 1
+                if depth > 8:
                     continue
                 ctype = getattr(node, "ControlTypeName", "")
+                if ctype == "DocumentControl":
+                    continue
                 if ctype == "MenuItemControl":
                     name = (getattr(node, "Name", "") or "").strip()
-                    low = name.lower()
+                    low = name.replace("&", "").strip().lower()
                     if any(low == t or low.startswith(f"{t}\t") or low.startswith(f"{t} ") for t in targets):
                         rect = getattr(node, "BoundingRectangle", None)
                         if rect and rect.width() > 0 and rect.height() > 0:
