@@ -50,8 +50,6 @@ Sylvan Desktop Copilot (Windows)
 2. Press Alt+Space (or click the orb) to start/stop listening.
 3. Press Esc anytime to interrupt Sylvan while it is acting or speaking.
 4. Press Ctrl+Alt+X for the emergency kill switch.
-
-This build uses Sylvan's Cloudflare Worker proxy — no Gemini API key setup is required.
 "@ | Set-Content -Path "$outDir\README_RUN.txt" -Encoding UTF8
 
 $zipPath = "dist\Sylvan-v$Version-win64.zip"
