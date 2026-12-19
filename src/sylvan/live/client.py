@@ -1005,6 +1005,13 @@ class SylvanLiveClient:
         "focus_window",
         "browser_switch_tab",
         "browser_navigate",
+        "click_text",
+        "click_element",
+        "click_visual",
+        "click_at",
+        "click_normalized",
+        "type_into_text",
+        "type_into_element",
     })
 
     def _resolve_click_xy(self, name: str, args: dict[str, Any]) -> Optional[tuple[int, int]]:

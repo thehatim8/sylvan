@@ -2418,3 +2418,87 @@ async def test_browser_navigate_navigates_when_selected_tab_gets_specific_subpat
     assert ("ctrl", "l") in hotkeys
     assert pasted == ["https://www.youtube.com/@MrBeast"]
     assert "enter" in pressed
+
+
+def test_uipi_block_reason_detects_elevated_window_when_open_process_token_denied(monkeypatch):
+    import ctypes
+    from sylvan.windows.actions import _uipi_block_reason
+
+    monkeypatch.setattr("sylvan.windows.actions._is_process_elevated", lambda: False)
+
+    class _FakeUser32:
+        def WindowFromPoint(self, _pt):
+            return 101
+
+        def GetAncestor(self, _hwnd, _flags):
+            return 202
+
+        def GetWindowThreadProcessId(self, _hwnd, pid_ref):
+            pid_ref._obj.value = 99999
+            return 1
+
+        def GetWindowTextLengthW(self, _hwnd):
+            return 12
+
+        def GetWindowTextW(self, _hwnd, buf, _n):
+            buf.value = "Task Manager"
+            return 12
+
+    closed = []
+
+    class _FakeKernel32:
+        def OpenProcess(self, *_a):
+            return 555
+
+        def CloseHandle(self, h):
+            closed.append(h)
+
+    class _FakeAdvapi32:
+        def OpenProcessToken(self, *_a):
+            return 0  # Access Denied
+
+    monkeypatch.setattr(ctypes.windll, "user32", _FakeUser32())
+    monkeypatch.setattr(ctypes.windll, "kernel32", _FakeKernel32())
+    monkeypatch.setattr(ctypes.windll, "advapi32", _FakeAdvapi32())
+
+    reason = _uipi_block_reason(357, 448)
+    assert reason is not None
+    assert "Task Manager" in reason
+    assert "Administrator" in reason
+    assert closed == [555]
+
+
+@pytest.mark.asyncio
+async def test_auto_see_captures_post_click_screenshot_for_verification(monkeypatch):
+    from sylvan.audio.stream import AudioEngine
+    from sylvan.live.client import SylvanLiveClient
+    from sylvan.windows.screen import ScreenCapture
+
+    monkeypatch.setattr(
+        "sylvan.live.client.capture_screen_jpeg",
+        lambda *_a, **_kw: ScreenCapture(
+            jpeg_bytes=b"post-click-jpeg",
+            width=1280,
+            height=720,
+            screen_width=1920,
+            screen_height=1080,
+            window_title="Task Manager",
+            redacted=False,
+        ),
+    )
+
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
+
+    async def _fake_click_text(**_kw):
+        return {"status": "ok", "detail": "Clicked 'Performance'."}
+
+    monkeypatch.setattr(actions, "click_text", _fake_click_text)
+    client = SylvanLiveClient(
+        config=SylvanConfig(api_key="dummy"),
+        safety=SafetyPolicy(),
+        audio=AudioEngine(),
+        actions=actions,
+    )
+    res = await client._dispatch_tool("click_text", {"text_query": "Performance"})
+    assert res["status"] == "ok"
+    assert client._pending_screen == b"post-click-jpeg"

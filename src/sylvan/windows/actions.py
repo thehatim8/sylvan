@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import ctypes.wintypes
 import os
 import re
 import shutil
@@ -184,8 +185,6 @@ def _uipi_block_reason(x: Optional[int] = None, y: Optional[int] = None) -> Opti
 
         hwnd = 0
         if x is not None and y is not None:
-            import ctypes.wintypes
-
             pt = ctypes.wintypes.POINT(int(x), int(y))
             child = user32.WindowFromPoint(pt)
             if child:
@@ -224,24 +223,30 @@ def _uipi_block_reason(x: Optional[int] = None, y: Optional[int] = None) -> Opti
             )
         try:
             htoken = ctypes.c_void_p()
-            if advapi32.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(htoken)):
-                try:
-                    elevated = ctypes.c_ulong(0)
-                    ret_len = ctypes.c_ulong(0)
-                    if advapi32.GetTokenInformation(
-                        htoken,
-                        TokenElevation,
-                        ctypes.byref(elevated),
-                        ctypes.sizeof(elevated),
-                        ctypes.byref(ret_len),
-                    ) and elevated.value:
-                        return (
-                            f"Cannot click or type in '{title or 'this window'}' because it is running as "
-                            "Administrator (Windows UIPI blocks non-admin input). Stop retrying and tell the user "
-                            "to run Sylvan as Administrator for Task Manager / admin windows."
-                        )
-                finally:
-                    kernel32.CloseHandle(htoken)
+            if not advapi32.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(htoken)):
+                # OpenProcessToken fails with Access Denied when Medium-integrity Sylvan inspects High/Admin process
+                return (
+                    f"Cannot click or type in '{title or 'this window'}' because it is running as "
+                    "Administrator (Windows UIPI blocks non-admin input). Stop retrying and tell the user "
+                    "to run Sylvan as Administrator for Task Manager / admin windows."
+                )
+            try:
+                elevated = ctypes.c_ulong(0)
+                ret_len = ctypes.c_ulong(0)
+                if advapi32.GetTokenInformation(
+                    htoken,
+                    TokenElevation,
+                    ctypes.byref(elevated),
+                    ctypes.sizeof(elevated),
+                    ctypes.byref(ret_len),
+                ) and elevated.value:
+                    return (
+                        f"Cannot click or type in '{title or 'this window'}' because it is running as "
+                        "Administrator (Windows UIPI blocks non-admin input). Stop retrying and tell the user "
+                        "to run Sylvan as Administrator for Task Manager / admin windows."
+                    )
+            finally:
+                kernel32.CloseHandle(htoken)
         finally:
             kernel32.CloseHandle(hproc)
     except Exception:
@@ -331,7 +336,6 @@ def _crop_to_target_window(image) -> Any:
             return image
         rect = ctypes.wintypes.RECT() if hasattr(ctypes, "wintypes") else None
         if rect is None:
-            import ctypes.wintypes
             rect = ctypes.wintypes.RECT()
         if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
             return image
