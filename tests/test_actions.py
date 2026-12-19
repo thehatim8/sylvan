@@ -2353,3 +2353,68 @@ def test_extract_screen_text_keeps_single_column_flat(monkeypatch):
     out = ocr.extract_screen_text(Image.new("RGB", (1000, 600), "white"))
     assert "[Column" not in out
     assert out == "Line A\nLine B"
+
+
+def test_find_text_in_image_prefers_inverted_exact_match_over_native_fuzzy_match(monkeypatch):
+    from PIL import Image
+    from sylvan.windows import ocr
+
+    call_idx = {"n": 0}
+
+    def _fake_extract(_raw, max_lines=200):
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            # Pass 1 (native): only fuzzy 'subscribe' banner text found
+            return (
+                [{"type": "OcrText", "name": "subscribe for a cookie :)", "x": 862, "y": 269}],
+                [{"type": "OcrWord", "name": "subscribe", "x": 862, "y": 269}],
+            )
+        # Pass 2 (inverted): exact 'Subscribed' pill button found
+        return (
+            [{"type": "OcrText", "name": "Subscribed", "x": 680, "y": 500}],
+            [{"type": "OcrWord", "name": "Subscribed", "x": 680, "y": 500}],
+        )
+
+    monkeypatch.setattr(ocr, "_run_winocr", lambda _img: object())
+    monkeypatch.setattr(ocr, "_extract_lines_and_words", _fake_extract)
+
+    hit = ocr.find_text_in_image(Image.new("RGB", (1280, 720), "black"), "Subscribed")
+    assert hit is not None
+    assert hit["name"] == "Subscribed"
+    assert (hit["x"], hit["y"]) == (680, 500)
+
+
+@pytest.mark.asyncio
+async def test_browser_navigate_navigates_when_selected_tab_gets_specific_subpath(monkeypatch):
+    hotkeys = []
+    pasted = []
+    pressed = []
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
+
+    async def _no_cdp(*_a, **_kw):
+        return {"status": "error", "detail": "CDP off"}
+
+    monkeypatch.setattr(actions.chrome, "list_tabs", _no_cdp)
+    monkeypatch.setattr(actions.chrome, "navigate", _no_cdp)
+    monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _q: "Google Chrome")
+    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: "(90) mrbeast - YouTube - Google Chrome")
+    monkeypatch.setattr(
+        "sylvan.windows.actions.get_chrome_tabs_uia",
+        lambda _m=50: [{"index": 1, "title": "(90) mrbeast - YouTube", "x": 200, "y": 20, "selected": True, "pinned": False}],
+    )
+    monkeypatch.setattr("sylvan.windows.actions._capture_viewport_thumb", lambda: None)
+    monkeypatch.setattr("sylvan.windows.actions.pyautogui.hotkey", lambda *k: hotkeys.append(k))
+    monkeypatch.setattr("sylvan.windows.actions._paste_preserving_clipboard", lambda t: pasted.append(t))
+    monkeypatch.setattr("sylvan.windows.actions.pyautogui.press", lambda k: pressed.append(k))
+    monkeypatch.setattr("sylvan.windows.actions.time.sleep", lambda _s: None)
+
+    async def _fast_ready(**_kw):
+        return {"window": "MrBeast - YouTube - Google Chrome", "page_ready": True}
+
+    monkeypatch.setattr(actions, "_wait_for_page_ready", _fast_ready)
+
+    res = await actions.browser_navigate("https://www.youtube.com/@MrBeast", new_tab=False, reuse_existing=True)
+    assert res["status"] == "ok"
+    assert ("ctrl", "l") in hotkeys
+    assert pasted == ["https://www.youtube.com/@MrBeast"]
+    assert "enter" in pressed

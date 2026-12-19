@@ -258,11 +258,7 @@ def find_text_in_image(
     candidates = (words + lines) if " " not in needle else (lines + words)
     hit = _best_match(candidates, needle, prefer_content_y=prefer_content_y)
     in_toolbar = hit is not None and prefer_content_y > 0 and int(hit.get("y", 9999)) <= prefer_content_y
-    if (
-        hit is not None
-        and not in_toolbar
-        and (hit["name"].strip().lower() == needle or len(hit["name"]) <= len(needle) + 12)
-    ):
+    if hit is not None and not in_toolbar and hit["name"].strip().lower() == needle:
         return hit
 
     # Pass 2: inverted image for dark-mode white-on-grey pills (e.g., YouTube 'Subscribed', Discord)
@@ -273,9 +269,15 @@ def find_text_in_image(
     if inv_hit is not None:
         if hit is None:
             return inv_hit
-        hit_toolbar = prefer_content_y > 0 and int(hit.get("y", 9999)) <= prefer_content_y
-        inv_toolbar = prefer_content_y > 0 and int(inv_hit.get("y", 9999)) <= prefer_content_y
-        if (inv_toolbar, len(inv_hit["name"])) < (hit_toolbar, len(hit["name"])):
+
+        def _rank(item: dict[str, Any]) -> tuple[int, int, int, int]:
+            low = item["name"].strip().lower()
+            is_exact = 0 if low == needle else 1
+            is_toolbar = 1 if (prefer_content_y > 0 and int(item.get("y", 9999)) <= prefer_content_y) else 0
+            is_word = 0 if re.search(rf"\b{re.escape(needle)}\b", low) else 1
+            return (is_exact, is_toolbar, is_word, len(item["name"]))
+
+        if _rank(inv_hit) < _rank(hit):
             return inv_hit
 
     return hit

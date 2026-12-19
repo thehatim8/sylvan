@@ -2185,6 +2185,9 @@ class WindowsActions:
         is_internal_scheme = target_url.lower().startswith(("chrome://", "edge://", "about:", "file://"))
 
         if reuse_existing and not is_internal_scheme:
+            from urllib.parse import urlparse
+
+            parsed_path = urlparse(target_url).path.strip("/")
             terms = _extract_site_match_terms(target_url)
             # 1. Try CDP tab list first if active
             cdp_tabs = await self.chrome.list_tabs()
@@ -2193,6 +2196,8 @@ class WindowsActions:
                     t_url = str(tab.get("url", "")).lower()
                     t_title = str(tab.get("title", "")).lower()
                     if any(term in t_url or term in t_title for term in terms):
+                        if not new_tab and parsed_path and parsed_path.lower() not in t_url:
+                            continue
                         sw = await self.chrome.switch_tab(str(tab["index"]))
                         if sw.get("status") == "ok":
                             self.registry.clear()
@@ -2207,7 +2212,7 @@ class WindowsActions:
                         (t for t in tabs if any(term in str(t.get("title", "")).lower() for term in terms)),
                         None,
                     )
-                    if matched_tab is not None:
+                    if matched_tab is not None and not (matched_tab.get("selected") and not new_tab and bool(parsed_path)):
                         if not matched_tab.get("selected"):
                             tx, ty = int(matched_tab["x"]), int(matched_tab["y"])
                             self._notify_click(tx, ty)
