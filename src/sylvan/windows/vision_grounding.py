@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from typing import Any, Optional
 
@@ -60,11 +61,17 @@ def parse_grounding_response(
         return {"status": "error", "detail": "Visual grounding response was not a JSON object."}
 
     if not data.get("found", False):
-        reason = str(data.get("label") or data.get("reason") or "Target not found on screen.")
-        return {"status": "error", "detail": reason}
+        why = str(data.get("reason") or "").strip()
+        return {
+            "status": "error",
+            "not_found": True,
+            "detail": "Target not found on screen" + (f": {why}" if why else ".")
+            + " It may be in a different view/folder, scrolled away, or not exist—look at the screenshot first.",
+        }
 
     box = data.get("box_2d")
     if not isinstance(box, (list, tuple)) or len(box) != 4:
+        logging.getLogger("sylvan.live").warning("GROUNDING_BAD_BOX: %s", str(raw_text)[:300])
         return {"status": "error", "detail": "Visual grounding response missing valid 'box_2d' [ymin, xmin, ymax, xmax]."}
 
     try:
@@ -116,6 +123,7 @@ async def locate_visual_target(
     client: Optional[Any] = None,
     screen_rect: Optional[tuple[int, int, int, int]] = None,
     timeout: float = 12.0,
+    high_res_refine: bool = True,
 ) -> dict[str, Any]:
     """Locate a visual UI target on a clean screenshot using Gemini 2D bounding-box grounding."""
     query = target.strip()
@@ -143,10 +151,10 @@ async def locate_visual_target(
         '- "label": short description of the matched element\n'
     )
 
-    try:
+    async def _run_grounding(img_bytes: bytes) -> str:
         active_client = client or genai.Client(api_key=api_key)
         contents = [
-            types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+            types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
             prompt,
         ]
         try:
@@ -178,16 +186,59 @@ async def locate_visual_target(
                 )
             else:
                 raise
-        raw_text = (getattr(resp, "text", None) or "").strip()
+        return (getattr(resp, "text", None) or "").strip()
+
+    try:
+        raw_text = await _run_grounding(jpeg_bytes)
     except asyncio.TimeoutError:
         return {"status": "error", "detail": f"Visual grounding timed out after {timeout:.0f}s."}
     except Exception as exc:
         return {"status": "error", "detail": f"Visual grounding failed: {exc}"}
 
-    return parse_grounding_response(
+    pass1 = parse_grounding_response(
         raw_text=raw_text,
         screen_width=screen_w,
         screen_height=screen_h,
         offset_x=offset_x,
         offset_y=offset_y,
     )
+    if (
+        pass1.get("status") == "ok"
+        and high_res_refine
+        and getattr(image, "width", 0) > 1100
+        and hasattr(image, "crop")
+    ):
+        x1, y1, x2, y2 = pass1["rect"]
+        if (x2 - x1) < 160 or (y2 - y1) < 100:
+            crop_size = 512
+            rel_cx = int(pass1["x"]) - offset_x
+            rel_cy = int(pass1["y"]) - offset_y
+            c_left = max(0, min(image.width - crop_size, rel_cx - crop_size // 2))
+            c_top = max(0, min(image.height - crop_size, rel_cy - crop_size // 2))
+            c_right = min(image.width, c_left + crop_size)
+            c_bottom = min(image.height, c_top + crop_size)
+            if (c_right - c_left) >= 64 and (c_bottom - c_top) >= 64:
+                try:
+                    crop_img = image.crop((c_left, c_top, c_right, c_bottom))
+                    crop_bytes, _cw, _ch = encode_image_to_jpeg(
+                        crop_img,
+                        max_width=crop_size,
+                        max_height=crop_size,
+                        quality=85,
+                        controls=None,
+                        draw_grid=False,
+                    )
+                    raw_pass2 = await _run_grounding(crop_bytes)
+                    pass2 = parse_grounding_response(
+                        raw_text=raw_pass2,
+                        screen_width=crop_img.width,
+                        screen_height=crop_img.height,
+                        offset_x=offset_x + c_left,
+                        offset_y=offset_y + c_top,
+                    )
+                    if pass2.get("status") == "ok":
+                        pass2["refined"] = True
+                        return pass2
+                except Exception:
+                    pass
+    return pass1

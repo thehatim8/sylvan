@@ -3,6 +3,14 @@
   "name": "sylvan-proxy",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-19",
+  // Per-access-token request cap so one leaked/shared token cannot drain every Gemini key.
+  "ratelimits": [
+    {
+      "name": "TOKEN_RATE_LIMITER",
+      "namespace_id": "7301",
+      "simple": { "limit": 120, "period": 60 }
+    }
+  ],
   "observability": {
     "enabled": true,
     "traces": {

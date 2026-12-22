@@ -63,7 +63,7 @@ def test_user_profile_routines_identity_lookup_and_prompt_formatting(tmp_path):
     prof.remember(
         category="routine",
         key="open my workspace",
-        value="https://web.jibble.io/dashboard, https://trello.com/b/2jMuqKDf/hateem",
+        value="https://web.jibble.io/dashboard, https://trello.com/b/ExAmpLe1/hateem",
         notes="Open in new tabs and pin",
     )
     prof.remember(category="contact", key="brother", value="sameer_x", platform="Discord", aliases="Sam")

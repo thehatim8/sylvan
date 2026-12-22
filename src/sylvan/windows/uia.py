@@ -225,6 +225,34 @@ def _find_target_hwnd_excluding_self() -> int:
     return found[0] if found else 0
 
 
+def find_page_rect(hwnd: int, max_depth: int = 14) -> Optional[tuple[int, int, int, int]]:
+    """Screen rect of the web page shown in a browser window (its largest document), or None."""
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return None
+    try:
+        import uiautomation as auto
+
+        rects: list[tuple[int, int, int, int]] = []
+
+        def _walk(node: Any, depth: int) -> None:
+            for child in node.GetChildren():
+                if child.ControlTypeName == "DocumentControl":
+                    r = child.BoundingRectangle
+                    rects.append((int(r.left), int(r.top), int(r.right), int(r.bottom)))
+                elif depth < max_depth:
+                    _walk(child, depth + 1)
+
+        with auto.UIAutomationInitializerInThread():
+            root = auto.ControlFromHandle(hwnd)
+            if root is not None:
+                _walk(root, 0)
+        area = lambda r: max(0, r[2] - r[0]) * max(0, r[3] - r[1])  # noqa: E731
+        best = max(rects, key=area, default=None)
+        return best if best is not None and area(best) > 40_000 else None
+    except Exception:
+        return None
+
+
 def _is_meaningful_control(ctrl_type: str, name: str, node: Any) -> bool:
     if ctrl_type not in INTERACTIVE_TYPES:
         return False
@@ -313,6 +341,49 @@ def get_chrome_tabs_uia(max_tabs: int = 50) -> list[dict[str, Any]]:
         return []
 
 
+def get_chrome_address_bar_url() -> str:
+    """Read Chrome's UIA Address Bar URL without touching the clipboard or pressing hotkeys."""
+    try:
+        import uiautomation as auto
+    except ImportError:
+        return ""
+    try:
+        with auto.UIAutomationInitializerInThread():
+            hwnd = _find_target_hwnd_excluding_self()
+            fg = auto.ControlFromHandle(hwnd) if hwnd else auto.GetForegroundControl()
+            if not fg:
+                return ""
+            queue: deque[tuple[Any, int]] = deque([(fg, 0)])
+            while queue:
+                node, depth = queue.popleft()
+                if depth > 12:
+                    continue
+                ctrl_type = getattr(node, "ControlTypeName", "")
+                if ctrl_type == "DocumentControl":
+                    continue
+                if ctrl_type == "EditControl":
+                    name = (getattr(node, "Name", "") or "").strip().lower()
+                    val = ""
+                    try:
+                        pat = node.GetValuePattern()
+                        if pat is not None:
+                            val = str(getattr(pat, "Value", "") or "").strip()
+                    except Exception:
+                        pass
+                    if "address and search bar" in name or (
+                        val and (val.startswith(("http://", "https://")) or "." in val.split("/")[0])
+                    ):
+                        return val
+                try:
+                    for child in node.GetChildren():
+                        queue.append((child, depth + 1))
+                except Exception:
+                    continue
+            return ""
+    except Exception:
+        return ""
+
+
 def find_menu_item_uia(labels: tuple[str, ...]) -> Optional[dict[str, Any]]:
     """Locate a visible context-menu item matching any label in labels via UIA."""
     if os.getenv("PYTEST_CURRENT_TEST"):
@@ -397,6 +468,69 @@ def find_menu_item_uia(labels: tuple[str, ...]) -> Optional[dict[str, Any]]:
         return None
 
 
+_EDITABLE_TYPES = ("EditControl", "ComboBoxControl", "DocumentControl")
+
+
+def get_focused_text_field() -> Optional[dict[str, Any]]:
+    """Return the control that has keyboard focus when it is a text field, with its current text.
+
+    {"type", "name", "value", "readable", "multiline"}; None when focus is not in a text field. One UIA call (no tree
+    walk), so it is cheap enough to run after every click and every typed string.
+    """
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return None
+    try:
+        import uiautomation as auto
+    except ImportError:
+        return None
+    try:
+        with auto.UIAutomationInitializerInThread():
+            node = auto.GetFocusedControl()
+            if not node:
+                return None
+            ctrl_type = getattr(node, "ControlTypeName", "") or ""
+            value: Optional[str] = None
+            read_only = False
+            try:
+                pat = node.GetPattern(auto.PatternId.ValuePattern)
+                if pat is not None:
+                    value = str(getattr(pat, "Value", "") or "")
+                    read_only = bool(getattr(pat, "IsReadOnly", False))
+            except Exception:
+                pat = None
+            if ctrl_type not in _EDITABLE_TYPES and value is None:
+                return None
+            if read_only or (ctrl_type == "DocumentControl" and value is None):
+                # A whole web page / read-only document has focus, not a field the user can type into.
+                return None
+            selected = ""
+            try:
+                tp = node.GetPattern(auto.PatternId.TextPattern)
+            except Exception:
+                tp = None
+            if tp is not None:
+                if value is None:
+                    try:
+                        value = str(tp.DocumentRange.GetText(2000) or "")
+                    except Exception:
+                        value = None
+                try:
+                    sel = tp.GetSelection() or []
+                    selected = str(sel[0].GetText(2000) or "") if sel else ""
+                except Exception:
+                    selected = ""
+            return {
+                "type": ctrl_type.replace("Control", ""),
+                "name": (getattr(node, "Name", "") or "").strip()[:80],
+                "value": value if value is not None else "",
+                "readable": value is not None,
+                "selected": selected,
+                "multiline": ctrl_type == "DocumentControl" or "\n" in (value or ""),
+            }
+    except Exception:
+        return None
+
+
 def find_editable_controls_uia(max_controls: int = 40, max_depth: int = 28) -> list[dict[str, Any]]:
     """Targeted deep UIA scan for Edit/ComboBox/focusable Document controls (for Gmail/web forms)."""
     if os.getenv("PYTEST_CURRENT_TEST"):
@@ -465,6 +599,49 @@ def find_editable_controls_uia(max_controls: int = 40, max_depth: int = 28) -> l
             return results
     except Exception:
         return []
+
+
+def get_chrome_address_bar_url() -> str:
+    """Read Chrome's UIA Address Bar URL without touching the clipboard or pressing hotkeys."""
+    try:
+        import uiautomation as auto
+    except ImportError:
+        return ""
+    try:
+        with auto.UIAutomationInitializerInThread():
+            hwnd = _find_target_hwnd_excluding_self()
+            fg = auto.ControlFromHandle(hwnd) if hwnd else auto.GetForegroundControl()
+            if not fg:
+                return ""
+            queue: deque[tuple[Any, int]] = deque([(fg, 0)])
+            while queue:
+                node, depth = queue.popleft()
+                if depth > 12:
+                    continue
+                ctrl_type = getattr(node, "ControlTypeName", "")
+                if ctrl_type == "DocumentControl":
+                    continue
+                if ctrl_type == "EditControl":
+                    name = (getattr(node, "Name", "") or "").strip().lower()
+                    val = ""
+                    try:
+                        pat = node.GetValuePattern()
+                        if pat is not None:
+                            val = str(getattr(pat, "Value", "") or "").strip()
+                    except Exception:
+                        pass
+                    if "address and search bar" in name or (
+                        val and (val.startswith(("http://", "https://")) or "." in val.split("/")[0])
+                    ):
+                        return val
+                try:
+                    for child in node.GetChildren():
+                        queue.append((child, depth + 1))
+                except Exception:
+                    continue
+            return ""
+    except Exception:
+        return ""
 
 
 def get_active_window_summary(

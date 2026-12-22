@@ -36,6 +36,8 @@ class AudioEngine:
         self._out_stream: Optional[sd.OutputStream] = None
         self.muted = False
         self.speaker_muted = False
+        # Push-to-talk key held: capture even while muted or right after playback (you chose to talk).
+        self.ptt_open = False
         self.mic_error: Optional[str] = None
         self._running = False
         self._last_playback_end = 0.0
@@ -65,7 +67,9 @@ class AudioEngine:
         self._running = True
 
         def _on_mic(indata: np.ndarray, frames: int, time_info, status) -> None:
-            if not self._running or self.muted or self.is_playing() or self._loop is None:
+            if not self._running or self._loop is None:
+                return
+            if not self.ptt_open and (self.muted or self.is_playing()):
                 return
             pcm = indata.tobytes()
             self._loop.call_soon_threadsafe(self._enqueue_mic_nonblocking, pcm)

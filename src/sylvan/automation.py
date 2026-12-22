@@ -130,11 +130,27 @@ class AutomationManager:
         if handler is None:
             return {"status": "error", "detail": f"Unknown action tool '{tname}'."}
         clean_args = dict(tool_args or {})
+        sends_text = tname in ("type_text", "type_into_text") and bool(clean_args.get("press_enter"))
+        sends_key = tname == "press_hotkey" and {str(k).lower() for k in clean_args.get("keys", [])} & {"enter", "return"}
+        if sends_text or sends_key:
+            # A timer that keeps typing + Enter spams the same message and types into whatever window is focused.
+            return {
+                "status": "error",
+                "detail": (
+                    "Repeating a fixed message is not allowed (it spams the person and types into whatever window is "
+                    "in front). To keep a conversation going, use start_chat_responder(app, contact, ...), which reads "
+                    "the chat and replies only to new messages."
+                ),
+            }
         try:
             sig = inspect.signature(handler)
-            sig.bind(**clean_args)
+        except (TypeError, ValueError):
+            sig = None  # builtins/mocks without an introspectable signature
+        try:
+            if sig is not None:
+                sig.bind(**clean_args)
         except TypeError as exc:
-            valid_params = list(sig.parameters.keys())
+            valid_params = list(sig.parameters.keys()) if sig is not None else []
             return {
                 "status": "error",
                 "detail": f"Invalid arguments for '{tname}': {exc}. Valid parameters: {valid_params}.",
@@ -170,6 +186,41 @@ class AutomationManager:
             "max_runs": runs,
             "detail": f"Started automated task '{label}' (id={task_id}) running '{tname}' every {interval:.1f}s.",
         }
+
+    def start_runner(
+        self,
+        name: str,
+        kind: str,
+        runner: Callable[["AutomatedTask", Callable[[], bool]], Any],
+        interval_seconds: float,
+        detail: str = "",
+    ) -> dict[str, Any]:
+        """Run a custom background loop (e.g. a chat responder) that stop_automated_task / list / stop_all manage."""
+        if len(self._tasks) >= self.max_tasks:
+            return {"status": "error", "detail": f"Maximum of {self.max_tasks} active automated tasks reached. Stop one first."}
+        task_id = uuid.uuid4().hex[:6]
+        task = AutomatedTask(
+            task_id=task_id,
+            name=(name or kind).strip() or kind,
+            tool_name=kind,
+            tool_args={},
+            interval_seconds=float(interval_seconds),
+        )
+        self._tasks[task_id] = task
+
+        async def _wrapped() -> None:
+            try:
+                await runner(task, lambda: (not task.running) or self.safety.is_killed())
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                self._emit("Error", f"Automation '{task.name}' failed: {exc}")
+            finally:
+                task.running = False
+                self._tasks.pop(task.task_id, None)
+
+        task.async_task = asyncio.create_task(_wrapped())
+        return {"status": "ok", "task_id": task_id, "name": task.name, "detail": detail or f"Started '{task.name}' (id={task_id})."}
 
     def list_tasks(self) -> list[dict[str, Any]]:
         """Return metadata for all currently running automated tasks."""
