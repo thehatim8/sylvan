@@ -249,6 +249,36 @@ async def test_an_unavailable_model_falls_back_to_the_other_one(first):
     assert asked[-1] == "big" and set(asked[:-1]) == {"lite"}
 
 
+@pytest.mark.asyncio
+async def test_waits_out_an_overload_of_every_model():
+    asked: list[str] = []
+
+    async def _gen(model, contents, config):
+        asked.append(model)
+        if len(asked) <= 5:  # first try, two retries, the other model, then one more round
+            raise RuntimeError("503 UNAVAILABLE. high demand")
+        return "ok-response"
+
+    assert await _orch(_gen)._generate_step([]) == "ok-response"
+    assert asked == ["lite", "lite", "lite", "big", "lite", "big"]
+
+
+@pytest.mark.asyncio
+async def test_stops_waiting_for_an_overload_after_the_kill_switch():
+    asked: list[str] = []
+
+    async def _gen(model, contents, config):
+        asked.append(model)
+        if model == "big":
+            orch.safety.trigger_kill_switch()
+        raise RuntimeError("503 UNAVAILABLE. high demand")
+
+    orch = _orch(_gen)
+    with pytest.raises(RuntimeError, match="503"):
+        await orch._generate_step([])
+    assert asked == ["lite", "lite", "lite", "big"]
+
+
 def _fc(name, args):
     part = types.Part(function_call=types.FunctionCall(name=name, args=args))
     return SimpleNamespace(candidates=[SimpleNamespace(content=types.Content(role="model", parts=[part]))],
