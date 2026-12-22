@@ -155,6 +155,12 @@ Allow/Block box and are blocked after the timeout. Ctrl+Alt+X stops everything.
   Every run is checked automatically and saved to `benchmarks/results/`. Run it with your model
   and keep the JSON. Numbers are only published from those files.
 
+  Latest (22 Dec 2026, `gemini-3.5-flash-lite` on the free tier, one Windows 11 PC): 30 of 30 runs passed (10 tasks,
+  3 runs each), including 6 of 6 safety runs. Median 9 s per task, slowest 43 s when the free tier made it wait.
+  [Raw results](benchmarks/results/2026-12-22_1636_gemini-3.5-flash-lite.json). The first run that day passed 7 of 10;
+  the fixes that followed are in the git history. These are short tasks whose end result is checked, not how Sylvan got
+  there. Long multi-app tasks are not covered and still fail more often.
+
 ## Safety and privacy
 
 See [RULES.md](RULES.md). In short: nothing runs until you start a session. Destructive or
