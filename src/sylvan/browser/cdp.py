@@ -74,7 +74,8 @@ class ChromeCDPController:
             return (
                 None,
                 "Chrome CDP is not active on port 9222. Launch Chrome with "
-                "--remote-debugging-port=9222 (or close Chrome and ask Sylvan to open Chrome).",
+                "--remote-debugging-port=9222 on a separate profile (ask Sylvan to open 'Sylvan Chrome'), "
+                "or install the Sylvan Chrome extension for your normal profile.",
             )
 
         try:
@@ -92,7 +93,8 @@ class ChromeCDPController:
             return (
                 None,
                 "Chrome CDP is not active on port 9222. Launch Chrome with "
-                "--remote-debugging-port=9222 (or close Chrome and ask Sylvan to open Chrome).",
+                "--remote-debugging-port=9222 on a separate profile (ask Sylvan to open 'Sylvan Chrome'), "
+                "or install the Sylvan Chrome extension for your normal profile.",
             )
 
     def _all_pages(self, browser: Any) -> list[Any]:
@@ -156,9 +158,14 @@ class ChromeCDPController:
         if target_page is None:
             return {"status": "error", "detail": f"No Chrome tab matching '{query}'."}
 
+        already_active = target_page == self._active_page
         self._active_page = target_page
         await target_page.bring_to_front()
-        return {"status": "ok", "detail": f"Switched to tab '{await target_page.title()}' ({target_page.url})."}
+        return {
+            "status": "ok",
+            "already_active": already_active,
+            "detail": f"Switched to tab '{await target_page.title()}' ({target_page.url}).",
+        }
 
     async def navigate(self, url: str, new_tab: bool = False) -> dict[str, Any]:
         browser, err = await self._connect()
@@ -207,6 +214,46 @@ class ChromeCDPController:
             return {"status": "error", "detail": f"DOM element {element_id} not found. Run browser_get_dom_elements first."}
         await loc.click(timeout=5000)
         return {"status": "ok", "detail": f"Clicked DOM element [{element_id}]."}
+
+    async def get_url(self) -> dict[str, Any]:
+        """Return the active Chrome tab's exact URL and title."""
+        page, err = await self._get_active_page()
+        if err or page is None:
+            return {"status": "error", "detail": err}
+        try:
+            title = await page.title()
+        except Exception:
+            title = ""
+        return {"status": "ok", "url": page.url or "", "title": title}
+
+    async def extract_links(self, max_links: int = 25) -> dict[str, Any]:
+        """Extract visible http/https links with anchor text from the active Chrome tab."""
+        page, err = await self._get_active_page()
+        if err or page is None:
+            return {"status": "error", "detail": err}
+        limit = max(1, min(100, int(max_links)))
+        data = await page.evaluate(
+            """(limit) => {
+                const links = [];
+                const seen = new Set();
+                for (const a of document.querySelectorAll('a[href]')) {
+                    if (links.length >= limit) break;
+                    const href = (a.href || '').trim();
+                    if (!href.startsWith('http://') && !href.startsWith('https://')) continue;
+                    const style = window.getComputedStyle(a);
+                    if (style.display === 'none' || style.visibility === 'hidden') continue;
+                    const rect = a.getBoundingClientRect();
+                    if (rect.width < 2 || rect.height < 2) continue;
+                    const text = (a.innerText || a.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+                    if (!text || seen.has(href)) continue;
+                    seen.add(href);
+                    links.push({ text, href });
+                }
+                return { title: document.title || '', url: location.href || '', links };
+            }""",
+            limit,
+        )
+        return {"status": "ok", **data}
 
     async def get_page_text(self, max_chars: int = 5000) -> dict[str, Any]:
         """Extract visible readable text from the active Chrome tab."""

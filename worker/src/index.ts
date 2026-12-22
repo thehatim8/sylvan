@@ -1,6 +1,11 @@
+interface RateLimiter {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
 export interface Env {
   GEMINI_API_KEYS: string;
   SYLVAN_ACCESS_TOKENS: string;
+  TOKEN_RATE_LIMITER?: RateLimiter;
 }
 
 const UPSTREAM_ORIGIN = "https://generativelanguage.googleapis.com";
@@ -23,9 +28,14 @@ async function sha256Bytes(value: string): Promise<ArrayBuffer> {
   return crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
 }
 
-async function verifyAccessToken(request: Request, allowedRaw: string | undefined): Promise<boolean> {
+function toHex(buf: ArrayBuffer): string {
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Returns a short, non-reversible id of the matched access token (for rate limiting/logs), or null. */
+async function verifyAccessToken(request: Request, allowedRaw: string | undefined): Promise<string | null> {
   const allowed = parseList(allowedRaw);
-  if (allowed.length === 0) return false;
+  if (allowed.length === 0) return null;
 
   const headerToken = request.headers.get("X-Sylvan-Token")?.trim() ?? "";
   const authHeader = request.headers.get("Authorization")?.trim() ?? "";
@@ -33,7 +43,7 @@ async function verifyAccessToken(request: Request, allowedRaw: string | undefine
     ? authHeader.slice(7).trim()
     : "";
   const candidate = headerToken || bearerToken;
-  if (!candidate) return false;
+  if (!candidate) return null;
 
   const candidateHash = await sha256Bytes(candidate);
   let matched = false;
@@ -43,7 +53,7 @@ async function verifyAccessToken(request: Request, allowedRaw: string | undefine
       matched = true;
     }
   }
-  return matched;
+  return matched ? toHex(candidateHash).slice(0, 16) : null;
 }
 
 function isAllowedGeminiPath(pathname: string): boolean {
@@ -82,9 +92,18 @@ export default {
       });
     }
 
-    if (!(await verifyAccessToken(request, env.SYLVAN_ACCESS_TOKENS))) {
+    const tokenId = await verifyAccessToken(request, env.SYLVAN_ACCESS_TOKENS);
+    if (!tokenId) {
       console.log(JSON.stringify({ event: "auth_denied", path: url.pathname }));
       return jsonError(401, "Unauthorized");
+    }
+
+    if (env.TOKEN_RATE_LIMITER) {
+      const { success } = await env.TOKEN_RATE_LIMITER.limit({ key: tokenId });
+      if (!success) {
+        console.log(JSON.stringify({ event: "rate_limited", tokenId, path: url.pathname }));
+        return jsonError(429, "Rate limit exceeded for this access token");
+      }
     }
 
     if (!isAllowedGeminiPath(url.pathname)) {

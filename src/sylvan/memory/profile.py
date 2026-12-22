@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
 from sylvan.config import PROJECT_ROOT
+from sylvan.memory.recent_work import write_json_atomic
 
 DEFAULT_PROFILE_PATH = PROJECT_ROOT / "data" / "user_profile.json"
 
@@ -68,7 +71,11 @@ class UserProfile:
                         self._last_mtime = self.path.stat().st_mtime
                         return self._copy_unlocked()
                 except Exception:
-                    pass
+                    # Keep what is there: the next save would otherwise replace it with an almost empty profile.
+                    try:
+                        shutil.copy2(self.path, self.path.with_name(f"{self.path.stem}.unreadable-{int(time.time())}.json"))
+                    except OSError:
+                        pass
             self._data = _empty_profile()
             self._last_mtime = 0.0
             return self._copy_unlocked()
@@ -77,8 +84,7 @@ class UserProfile:
         return json.loads(json.dumps(self._data))
 
     def _save_unlocked(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self._data, indent=2, ensure_ascii=False), encoding="utf-8")
+        write_json_atomic(self.path, self._data)
         try:
             self._last_mtime = self.path.stat().st_mtime
         except OSError:

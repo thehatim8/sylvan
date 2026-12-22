@@ -7,10 +7,11 @@ import winsound
 from typing import Optional
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QTextOption
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -26,7 +27,11 @@ class ApprovalToast(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            # Never take the keyboard: an Enter or Space the user is typing elsewhere must not press "Allow", and the
+            # chat box Sylvan is about to type into has to keep its focus.
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
         self.setFixedWidth(380)
         self.setStyleSheet(
@@ -50,7 +55,7 @@ class ApprovalToast(QWidget):
                 color: #ffffff;
                 border: none;
             }
-            QLabel#detail {
+            QPlainTextEdit#detail {
                 font-size: 12px;
                 color: #cbd5e1;
                 background-color: #111318;
@@ -95,10 +100,13 @@ class ApprovalToast(QWidget):
         self._summary_label.setWordWrap(True)
         layout.addWidget(self._summary_label)
 
-        self._detail_label = QLabel("")
+        # Plain text (a message can't pass itself off as formatting), wraps inside long links, scrolls when very long.
+        self._detail_label = QPlainTextEdit("")
         self._detail_label.setObjectName("detail")
-        self._detail_label.setWordWrap(True)
-        self._detail_label.setMaximumHeight(110)
+        self._detail_label.setReadOnly(True)
+        self._detail_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._detail_label.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self._detail_label.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         layout.addWidget(self._detail_label)
 
         btn_row = QHBoxLayout()
@@ -119,6 +127,21 @@ class ApprovalToast(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._on_tick)
+
+    MAX_DETAIL_HEIGHT = 300
+
+    def _set_detail(self, text: str) -> None:
+        """Show all of the text the user is approving, growing the box to fit (then scrolling)."""
+        box = self._detail_label
+        box.setPlainText(text)
+        margins = self.layout().contentsMargins()
+        box.setFixedWidth(self.width() - margins.left() - margins.right())
+        self.ensurePolished()
+        box.ensurePolished()
+        chrome = 2 * int(box.document().documentMargin()) + 22  # style padding, border, scroll bar allowance
+        flags = int(Qt.TextFlag.TextWrapAnywhere)
+        rect = box.fontMetrics().boundingRect(0, 0, box.width() - chrome - 10, 100000, flags, text)
+        box.setFixedHeight(min(self.MAX_DETAIL_HEIGHT, rect.height() + box.fontMetrics().lineSpacing() + chrome))
 
     def _position_bottom_right(self) -> None:
         screen = QGuiApplication.primaryScreen()
@@ -161,8 +184,7 @@ class ApprovalToast(QWidget):
 
         self._header_label.setText(f"Sylvan Permission Request ({self._remaining}s)")
         self._summary_label.setText(summary)
-        truncated = detail if len(detail) <= 320 else detail[:317] + "..."
-        self._detail_label.setText(truncated)
+        self._set_detail(detail)
 
         self._position_bottom_right()
         self.show()

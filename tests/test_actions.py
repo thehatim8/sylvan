@@ -70,9 +70,14 @@ async def test_file_create_read_overwrite_and_move(tmp_path):
     assert res_create["status"] == "ok"
     assert (await actions_deny.read_file(str(note)))["content"] == "hello sylvan"
 
-    # Overwriting existing file is Tier 2 -> blocked when toast denies
+    # Its own unchanged file is updated without asking...
+    assert (await actions_deny.write_file(str(note), "hello again"))["status"] == "ok"
+    note.write_text("the user's edit", encoding="utf-8")
+
+    # ...but overwriting anything the user wrote or changed is Tier 2 -> blocked when toast denies
     res_overwrite_blocked = await actions_deny.write_file(str(note), "changed")
     assert res_overwrite_blocked["status"] == "blocked"
+    assert note.read_text(encoding="utf-8") == "the user's edit"
 
     # Moving is Tier 2 -> allowed when toast approves
     actions_allow = WindowsActions(safety=SafetyPolicy(), config=config, toast_callback=lambda s, d: True)
@@ -103,7 +108,10 @@ async def test_browser_cdp_fallbacks_when_cdp_inactive(monkeypatch):
 
     reg = ElementRegistry()
     reg.update([{"id": 7, "type": "Button", "name": "Send", "x": 600, "y": 700}], window_title="ChatGPT - Google Chrome")
-    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"), registry=reg)
+    # "Send" is a Tier 2 click now; approve it so this test exercises the CDP fallback path.
+    actions = WindowsActions(
+        safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"), registry=reg, toast_callback=lambda s, d: True
+    )
 
     cdp_err = {"status": "error", "detail": "Chrome CDP is not active on port 9222."}
 
@@ -181,7 +189,11 @@ async def test_type_into_text_falls_back_from_reply_alias_to_message_box(monkeyp
         [{"id": 12, "type": "Edit", "name": "Type a message", "x": 700, "y": 960}],
         window_title="WhatsApp",
     )
-    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"), registry=reg)
+    asked = []
+    actions = WindowsActions(
+        safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"), registry=reg,
+        toast_callback=lambda summary, detail: asked.append(summary) or True,
+    )
 
     monkeypatch.setattr("sylvan.windows.actions.get_active_window_title", lambda: "WhatsApp")
     monkeypatch.setattr("sylvan.windows.actions.grab_raw_screen", lambda: None)
@@ -198,6 +210,7 @@ async def test_type_into_text_falls_back_from_reply_alias_to_message_box(monkeyp
     monkeypatch.setattr("pyautogui.press", lambda key: typed.append(f"<{key}>"))
 
     res = await actions.type_into_text("Type a reply", "hello again", press_enter=True)
+    assert asked == ["Send Message"]
     assert res["status"] == "ok"
     assert clicked == [{"x": 700, "y": 960}]
     assert typed == ["hello again", "<enter>"]
@@ -331,6 +344,7 @@ async def test_live_client_suppresses_second_duplicate_confirmation_speech():
     assert transcripts == [("Sylvan", "I've created the new folder.")]
 
 
+@pytest.mark.fakes_windows_api
 def test_bring_window_to_front_does_not_restore_non_minimized_window(monkeypatch):
     import ctypes
     from sylvan.windows.actions import _bring_window_to_front
@@ -713,8 +727,11 @@ async def test_browser_navigate_preserves_chrome_internal_scheme(monkeypatch):
     hotkeys = []
     pressed = []
     monkeypatch.setattr(actions.chrome, "navigate", _fake_cdp_err)
-    monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _t: "Google Chrome")
-    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: "Google Chrome")
+    title = ["New Tab - Google Chrome"]
+    monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _t: title[0])
+    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: title[0])
+    monkeypatch.setattr("sylvan.windows.actions._wait_for_new_tab", lambda _before: True)
+    monkeypatch.setattr("sylvan.windows.actions.get_chrome_address_bar_url", lambda: "instagram.com")
     monkeypatch.setattr("sylvan.windows.actions.get_chrome_tabs_uia", lambda *_a, **_kw: [])
     monkeypatch.setattr("sylvan.windows.actions._paste_preserving_clipboard", lambda txt: pasted.append(txt))
     monkeypatch.setattr("pyautogui.hotkey", lambda *keys: hotkeys.append(keys))
@@ -725,8 +742,9 @@ async def test_browser_navigate_preserves_chrome_internal_scheme(monkeypatch):
     assert res_cur["status"] == "ok"
     assert "https://chrome://" not in res_cur["detail"]
     assert pasted[-1] == "chrome://settings/appearance"
-    assert ("ctrl", "l") in hotkeys
+    assert hotkeys == [("ctrl", "l")]  # an empty tab is used as it is
 
+    title[0] = "Instagram - Google Chrome"
     res_new = await actions.browser_navigate("chrome://settings/appearance", new_tab=True)
     assert res_new["status"] == "ok"
     assert "https://chrome://" not in res_new["detail"]
@@ -929,6 +947,7 @@ async def test_open_application_strips_player_suffix_to_focus_existing_window(mo
     assert spawned == []
 
 
+@pytest.mark.fakes_windows_api
 def test_human_click_uses_move_and_held_mousedown_mouseup(monkeypatch):
     from sylvan.windows.actions import _human_click
 
@@ -1354,11 +1373,11 @@ async def test_type_into_text_to_clear_first_removes_recipient_chip(monkeypatch)
     monkeypatch.setattr("sylvan.windows.actions._paste_preserving_clipboard", lambda txt: events.append(("paste", txt)))
     monkeypatch.setattr("time.sleep", lambda _s: None)
 
-    res = await actions.type_into_text("To", "maheenq912@gmail.com", press_enter=True, clear_first=True)
+    res = await actions.type_into_text("To", "sam1@example.com", press_enter=True, clear_first=True)
     assert res["status"] == "ok"
     assert ("hotkey", ("ctrl", "a")) in events
     assert events.count(("press", "backspace")) == 2
-    assert ("write", "maheenq912@gmail.com") in events
+    assert ("write", "sam1@example.com") in events
     assert events[-1] == ("press", "enter")
 
 
@@ -1399,7 +1418,7 @@ async def test_live_client_recent_actions_and_think_through_level(monkeypatch):
     assert r_think["status"] == "ok"
     assert seen_thinking == [types.ThinkingLevel.HIGH]
 
-    await client._dispatch_tool("type_into_text", {"text_query": "To", "text": "maheenq912@gmail.com"})
+    await client._dispatch_tool("type_into_text", {"text_query": "To", "text": "sam1@example.com"})
     r_screen = await client._dispatch_tool("get_screen_and_ui", {"include_screenshot": False})
     assert "recent_actions" in r_screen
     assert any(a["tool"] == "type_into_text" for a in r_screen["recent_actions"])
@@ -1627,7 +1646,7 @@ async def test_browser_navigate_with_pin_true_pins_opened_tab(monkeypatch):
         return {"status": "ok", "pinned": True, "detail": "Pinned Chrome tab 'Trello'."}
 
     monkeypatch.setattr(actions, "browser_pin_tab", _fake_pin)
-    res = await actions.browser_navigate("https://trello.com/b/2jMuqKDf/hateem", new_tab=True, pin=True)
+    res = await actions.browser_navigate("https://trello.com/b/ExAmpLe1/hateem", new_tab=True, pin=True)
     assert res["status"] == "ok"
     assert res["pinned"] is True
     assert pin_calls == [("", True)]
@@ -2211,7 +2230,7 @@ async def test_browser_navigate_reuses_existing_tab_without_pinning(monkeypatch)
 
     monkeypatch.setattr(actions, "browser_pin_tab", _track_pin)
 
-    res = await actions.browser_navigate("https://trello.com/b/2jMuqKDf/hateem", new_tab=True, pin=False)
+    res = await actions.browser_navigate("https://trello.com/b/ExAmpLe1/hateem", new_tab=True, pin=False)
     assert res["status"] == "ok"
     assert res["reused_tab"] is True
     assert opened == []
@@ -2238,13 +2257,13 @@ async def test_browser_navigate_reuse_existing_false_opens_new_tab(monkeypatch):
     monkeypatch.setattr(actions, "_wait_for_page_ready", _fast_ready)
 
     res = await actions.browser_navigate(
-        "https://trello.com/b/2jMuqKDf/hateem",
+        "https://trello.com/b/ExAmpLe1/hateem",
         new_tab=True,
         pin=False,
         reuse_existing=False,
     )
     assert res["status"] == "ok"
-    assert opened == ["https://trello.com/b/2jMuqKDf/hateem"]
+    assert opened == ["https://trello.com/b/ExAmpLe1/hateem"]
 
 
 @pytest.mark.asyncio
@@ -2403,6 +2422,8 @@ async def test_browser_navigate_navigates_when_selected_tab_gets_specific_subpat
         lambda _m=50: [{"index": 1, "title": "(90) mrbeast - YouTube", "x": 200, "y": 20, "selected": True, "pinned": False}],
     )
     monkeypatch.setattr("sylvan.windows.actions._capture_viewport_thumb", lambda: None)
+    monkeypatch.setattr("sylvan.windows.actions._wait_for_new_tab", lambda _before: True)
+    monkeypatch.setattr("sylvan.windows.actions.get_chrome_address_bar_url", lambda: "youtube.com/results?search_query=mrbeast")
     monkeypatch.setattr("sylvan.windows.actions.pyautogui.hotkey", lambda *k: hotkeys.append(k))
     monkeypatch.setattr("sylvan.windows.actions._paste_preserving_clipboard", lambda t: pasted.append(t))
     monkeypatch.setattr("sylvan.windows.actions.pyautogui.press", lambda k: pressed.append(k))
@@ -2415,7 +2436,7 @@ async def test_browser_navigate_navigates_when_selected_tab_gets_specific_subpat
 
     res = await actions.browser_navigate("https://www.youtube.com/@MrBeast", new_tab=False, reuse_existing=True)
     assert res["status"] == "ok"
-    assert ("ctrl", "l") in hotkeys
+    assert hotkeys == [("ctrl", "t")]  # the search page the user has open stays
     assert pasted == ["https://www.youtube.com/@MrBeast"]
     assert "enter" in pressed
 
@@ -2502,3 +2523,82 @@ async def test_auto_see_captures_post_click_screenshot_for_verification(monkeypa
     res = await client._dispatch_tool("click_text", {"text_query": "Performance"})
     assert res["status"] == "ok"
     assert client._pending_screen == b"post-click-jpeg"
+
+
+@pytest.mark.asyncio
+async def test_browser_switch_tab_already_active_preserves_registry(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
+    actions.registry.update([{"id": 36, "type": "Button", "name": "Share", "x": 1800, "y": 130}], window_title="Untitled spreadsheet - Google Sheets - Google Chrome")
+
+    monkeypatch.setattr(actions.chrome, "switch_tab", AsyncMock(return_value={"status": "error", "detail": "CDP off"}))
+    monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _t: "Untitled spreadsheet - Google Sheets - Google Chrome")
+    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: "Untitled spreadsheet - Google Sheets - Google Chrome")
+    monkeypatch.setattr(
+        "sylvan.windows.actions.get_chrome_tabs_uia",
+        lambda _n=50: [{"index": 1, "title": "Untitled spreadsheet - Google Sheets", "x": 936, "y": 20, "selected": True}],
+    )
+    clicked: list[tuple[int, int]] = []
+    monkeypatch.setattr("sylvan.windows.actions._human_click", lambda x, y, *_a, **_kw: clicked.append((x, y)))
+
+    res = await actions.browser_switch_tab("Untitled spreadsheet")
+    assert res["status"] == "ok"
+    assert res["already_active"] is True
+    assert clicked == []
+    assert actions.registry.get(36) is not None
+
+
+@pytest.mark.asyncio
+async def test_type_into_text_search_skips_footer_ocr_hit(monkeypatch):
+    from PIL import Image
+
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
+    monkeypatch.setattr("sylvan.windows.actions._get_target_window_title", lambda: "Google - Google Chrome")
+    monkeypatch.setattr(
+        "sylvan.windows.actions.find_editable_controls_uia",
+        lambda: [{"name": "Search", "type": "ComboBox", "x": 700, "y": 420}],
+    )
+    monkeypatch.setattr("sylvan.windows.actions.grab_raw_screen", lambda: Image.new("RGB", (1920, 1080)))
+    monkeypatch.setattr("sylvan.windows.actions.find_text_in_image", lambda *_a, **_kw: {"name": "Search", "type": "OcrWord", "x": 406, "y": 1042})
+
+    clicked: list[tuple[int, int]] = []
+    monkeypatch.setattr("sylvan.windows.actions._human_click", lambda x, y, *_a, **_kw: clicked.append((x, y)))
+    monkeypatch.setattr("sylvan.windows.actions._paste_preserving_clipboard", lambda _t: None)
+    monkeypatch.setattr("sylvan.windows.actions.pyautogui.write", lambda *_a, **_kw: None)
+    monkeypatch.setattr("sylvan.windows.actions._press_key_reliable", lambda _k: None)
+    monkeypatch.setattr("sylvan.windows.actions.time.sleep", lambda _s: None)
+
+    res = await actions.type_into_text(text_query="Search", text="laptops", press_enter=True)
+    assert res["status"] == "ok"
+    assert clicked == [(700, 420)]
+
+
+@pytest.mark.asyncio
+async def test_live_client_nudges_stagnant_read_screen_text_and_delegates_complex_task(monkeypatch):
+    from unittest.mock import AsyncMock
+    from sylvan.audio.stream import AudioEngine
+    from sylvan.live.client import SylvanLiveClient
+
+    actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
+    monkeypatch.setattr(actions, "read_screen_text", AsyncMock(return_value={"status": "ok", "text": "Same AI Overview"}))
+
+    client = SylvanLiveClient(
+        config=SylvanConfig(api_key="dummy"),
+        safety=SafetyPolicy(),
+        audio=AudioEngine(),
+        actions=actions,
+    )
+    r1 = await client._dispatch_tool("read_screen_text", {})
+    assert "loop_warning" not in r1
+    r2 = await client._dispatch_tool("read_screen_text", {})
+    assert "loop_warning" in r2
+
+    monkeypatch.setattr(
+        client.orchestrator,
+        "run",
+        AsyncMock(return_value={"status": "ok", "summary": "Orchestrated done", "steps": 4}),
+    )
+    r3 = await client._dispatch_tool("execute_complex_task", {"goal": "Find 3 laptops and make sheet"})
+    assert r3["status"] == "ok"
+    assert r3["summary"] == "Orchestrated done"

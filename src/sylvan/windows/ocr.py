@@ -212,15 +212,21 @@ def _best_match(
         subs.sort(key=lambda it: (_y_rank(it), len(it["name"])))
         return subs[0]
 
-    # Fuzzy token-overlap fallback for OCR typos (e.g. "b'pe a message" matching "type a message")
+    # Fuzzy token-overlap fallback for OCR typos (e.g. "b'pe a message" matching "type a message").
+    # A partial overlap alone is not enough: "Chats" must not match "Locked chats", nor "message" match
+    # "Type a message", nor a banner containing "new"+"chat" match "Search or start a new chat". Unless every
+    # token is present, the whole candidate must also read like the query.
     tokens = [t for t in needle.split() if len(t) >= 3]
     if len(tokens) >= 2:
         scored: list[tuple[int, int, int, dict[str, Any]]] = []
         for it in items:
             cand = it["name"].lower()
             hits = sum(1 for t in tokens if t in cand)
-            if hits >= max(1, (len(tokens) + 1) // 2) and len(cand) <= len(needle) + 25:
-                scored.append((_y_rank(it), -hits, len(cand), it))
+            if hits < max(1, (len(tokens) + 1) // 2) or len(cand) > len(needle) + 25:
+                continue
+            if hits < len(tokens) and difflib.SequenceMatcher(None, needle, cand.strip()).ratio() < 0.72:
+                continue
+            scored.append((_y_rank(it), -hits, len(cand), it))
         if scored:
             scored.sort(key=lambda s: (s[0], s[1], s[2]))
             return scored[0][3]
@@ -235,7 +241,8 @@ def _best_match(
             if len(c_norm) < 3 or abs(len(c_norm) - len(n_norm)) > max_diff:
                 continue
             ratio = difflib.SequenceMatcher(None, n_norm, c_norm).ratio()
-            if ratio >= 0.72:
+            # Multi-word queries must nearly match; otherwise 'message' would pass for 'Type a message'.
+            if ratio >= (0.72 if " " not in needle else 0.88):
                 fuzzy.append((_y_rank(it), -ratio, len(it["name"]), it))
         if fuzzy:
             fuzzy.sort(key=lambda s: (s[0], s[1], s[2]))

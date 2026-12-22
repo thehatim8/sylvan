@@ -14,6 +14,13 @@ def test_tier_classification():
     assert policy.classify("wait_seconds", {"seconds": 1}).tier == ActionTier.TIER_0_READ
     assert policy.classify("browser_list_tabs").tier == ActionTier.TIER_0_READ
     assert policy.classify("browser_get_dom_elements").tier == ActionTier.TIER_0_READ
+    assert policy.classify("web_search", {"query": "laptops"}).tier == ActionTier.TIER_0_READ
+    assert policy.classify("browser_get_url").tier == ActionTier.TIER_0_READ
+    assert policy.classify("browser_extract_links").tier == ActionTier.TIER_0_READ
+    assert policy.classify("execute_complex_task", {"goal": "multi-app"}).tier == ActionTier.TIER_1_STANDARD
+    assert policy.classify("fill_spreadsheet", {"headers": [], "rows": []}).tier == ActionTier.TIER_1_STANDARD
+    assert policy.classify("compose_gmail", {"to": "a@b.com", "subject": "hi", "body": "yo"}).tier == ActionTier.TIER_1_STANDARD
+    assert policy.classify("write_in_notepad", {"content": "hello"}).tier == ActionTier.TIER_1_STANDARD
     assert policy.classify("click_at", {"x": 10, "y": 20}).tier == ActionTier.TIER_1_STANDARD
     assert policy.classify("browser_click", {"element_id": 1}).tier == ActionTier.TIER_1_STANDARD
     assert policy.classify("browser_type", {"element_id": 2, "text": "hi"}).tier == ActionTier.TIER_1_STANDARD
