@@ -80,8 +80,47 @@ def test_download_and_move_safety_tiers(tmp_path, monkeypatch):
     fresh.write_bytes(b"x")
     dst = str(tmp_path / "Walls" / "mountain-1.jpg")
     assert pol.classify("move_or_rename_path", {"source": str(fresh), "destination": dst}).tier == ActionTier.TIER_1_STANDARD
-    os.utime(fresh, (time.time() - 7200, time.time() - 7200))
-    assert pol.classify("move_or_rename_path", {"source": str(fresh), "destination": dst}).tier == ActionTier.TIER_2_TOAST_CONFIRM
+
+
+def test_only_risky_moves_ask(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    docs, other = home / "Documents", home / "Pictures"
+    for d in (docs / "sub", other / "taken", home / "AppData" / "Roaming" / "App", docs / ".git"):
+        d.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path / "temp"))
+    monkeypatch.setattr("sylvan.safety._AUTORUN_PATH_MARKERS", ("\\startup\\",))
+    for f in (docs / "a.txt", docs / "tool.ps1", docs / ".env", other / "a.txt", other / "b.txt"):
+        f.write_text("x")
+    pol = SafetyPolicy(project_root=docs / "sub" / "proj")
+
+    def asks(src, dst):
+        d = pol.classify("move_or_rename_path", {"source": str(src), "destination": str(dst)})
+        assert d.requires_toast == (d.tier == ActionTier.TIER_2_TOAST_CONFIRM)
+        return d.requires_toast
+
+    # The test folder itself sits in AppData\\Temp, so app-data checks are exercised separately below.
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path.anchor))
+    assert not asks(docs / "a.txt", docs / "final.txt")  # rename
+    assert not asks(docs / "a.txt", docs / "new" / "a.txt")  # into a folder that does not exist yet
+    assert not asks(docs / "a.txt", docs / "A.txt")  # change of case only
+    assert not asks(docs / "a.txt", other / "taken")  # onto a folder = into it
+    assert not asks(other / "taken", docs / "taken")  # an ordinary folder
+
+    assert asks(docs / "a.txt", other / "b.txt")  # overwrites a file
+    assert asks(docs / "a.txt", other)  # Pictures already has an a.txt
+    assert asks(docs / "a.txt", docs / "a.bat")  # becomes a script
+    assert asks(docs / "tool.ps1", docs / "tool.txt")  # hides a script
+    assert asks(docs / "a.txt", docs / "sub" / ".." / "startup" / "a.txt")  # autorun, reached through ..
+    assert asks(docs / ".env", docs / "env.txt")
+    assert asks(docs / "a.txt", docs / ".git" / "a.txt")
+    assert asks(docs, other / "Documents")  # a main user folder
+    assert asks(docs / "sub", other / "sub")  # holds Sylvan itself
+    assert asks(docs / "a.txt", "\\\\server\\share\\a.txt")  # leaves this PC
+    assert asks("a.txt", docs / "z.txt") and asks(docs / "missing.txt", docs / "z.txt")
+
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path / "temp"))
+    assert asks(home / "AppData" / "Roaming" / "App", docs / "App")
 
 
 @pytest.mark.asyncio

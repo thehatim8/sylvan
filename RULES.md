@@ -18,7 +18,7 @@ Every Windows tool exposed to Gemini is classified into one of three active tier
 | Tier | Category | Examples | Policy |
 | :--- | :--- | :--- | :--- |
 | **Tier 0** | **Read-Only Observation** | Capture screenshot, read active window title, inspect UI Automation (UIA) tree, list files/processes, read clipboard | **Auto-allowed** while a session is active |
-| **Tier 1** | **Standard Desktop Control** | Move/click cursor anywhere on screen, tap UI elements, type text, scroll, switch windows, open apps/URLs, create plain files | **Auto-allowed** while a session is active; logged in real time. **Context escalation:** a Tier 1 call is promoted to Tier 2 when its target makes it dangerous (see below). |
+| **Tier 1** | **Standard Desktop Control** | Move/click cursor anywhere on screen, tap UI elements, type text, scroll, switch windows, open apps/URLs, create plain files, move or rename files when that is easy to undo | **Auto-allowed** while a session is active; logged in real time. **Context escalation:** a Tier 1 call is promoted to Tier 2 when its target makes it dangerous (see below). |
 | **Tier 2** | **High-Risk / Destructive (Allow / Block Toast)** | Delete files or folders, overwrite files, close/kill apps or processes, run PowerShell/CMD commands, modify system settings, send messages/emails, submit forms | **Interactive Toast Gate**: Pops a Windows-style toast notification with **Allow** and **Block** buttons. Execution pauses until clicked:<br>• **Allow** -> executes the action.<br>• **Block** -> cancels the action and tells Sylvan it was blocked by the user. |
 
 > **Context Escalation (Tier 1 → Tier 2)** — enforced in `SafetyPolicy._tier1_escalation`, because chained Tier 1 actions can reach Tier 2 effects:
@@ -27,6 +27,7 @@ Every Windows tool exposed to Gemini is classified into one of three active tier
 > - Creating executable/script files (`.bat`, `.ps1`, `.vbs`, `.lnk`, …) or writing into Startup/system/`.ssh` locations.
 > - Pressing Enter in a message box (WhatsApp, Instagram, Slack, comment boxes...): the toast shows the chat window and the exact text. Each new text or chat asks again. A conversation started with `start_chat_responder` is approved once, when it starts.
 > - Clicking a control labelled Send / Submit / Post / Delete / Remove / Pay / Buy / Confirm / Transfer / Unsubscribe (via `click_text`, `click_visual`, `click_element`, `browser_click`).
+> - Moving or renaming when it would overwrite something, changes drive, or involves a program/script file, a main user folder, or a hidden, app-data, startup or system location. Any other move runs without asking, because moving it back undoes it.
 > - Sharing a Google Sheet with anyone (named emails or public link).
 > - Destructive hotkeys, with key aliases normalized (`control`→`ctrl` …): Alt+F4, Ctrl+W, Ctrl+Shift+W, Ctrl+Q, Win+L, Win+R, Ctrl+Enter, Alt+S, Shift+Delete, Ctrl+Shift+Delete, Ctrl+Alt+Del.
 >

@@ -2637,7 +2637,7 @@ class WindowsActions:
             return {"status": "error", "detail": str(exc)}
 
     async def move_or_rename_path(self, source: str, destination: str) -> dict[str, Any]:
-        """Move or rename a file or folder (Tier 2 Allow/Block Toast)."""
+        """Move or rename a file or folder (asks first when safety._move_risk finds a reason)."""
         if blocked := await self._guard("move_or_rename_path", {"source": source, "destination": destination}):
             return blocked
 

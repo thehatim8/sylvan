@@ -426,7 +426,7 @@ def _build_tool_declarations(non_blocking: bool = True) -> list[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="move_or_rename_path",
-            description="Move or rename a file or folder (requires Allow/Block toast).",
+            description="Move or rename a file or folder. Use full paths. Asks the user only when it is risky (overwrites, changes drive, or involves scripts, hidden or system files).",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
