@@ -7,6 +7,7 @@ import contextvars
 import inspect
 import ntpath
 import re
+import tempfile
 import threading
 from dataclasses import dataclass
 from enum import Enum
@@ -337,6 +338,44 @@ def _is_fresh_download(path: str, max_age_s: float = 900.0) -> bool:
         return False
 
 
+def _move_risk(source: str, destination: str, project_root: Path) -> Optional[str]:
+    """Why a move/rename needs the user's OK, or None when moving it back would fully undo it."""
+    try:
+        raw_src, raw_dst = Path(source).expanduser(), Path(destination).expanduser()
+        if not (raw_src.is_absolute() and raw_dst.is_absolute()):
+            return "uses an incomplete path"
+        if raw_src.is_symlink():
+            return "moves a link"
+        src, dst = raw_src.resolve(), raw_dst.resolve()
+        if not src.exists():
+            return "names a source that was not found"
+        # Moving onto an existing folder puts the source inside it.
+        final = dst / src.name if dst.is_dir() and dst != src else dst
+        if final.exists() and final != src:
+            return "would overwrite something that already exists"
+        if src.drive.lower() != final.drive.lower() or src.drive.startswith("\\\\"):
+            return "moves it to or from another drive"
+        home, temp = Path.home().resolve(), Path(tempfile.gettempdir()).resolve()
+        if src.is_dir():
+            if src.parent in (home, src) or any(src == p or src in p.parents for p in (home, temp, project_root)):
+                return "moves a main folder that apps rely on"
+        for path in (src, final):
+            low = str(path).lower()
+            if ntpath.splitext(low)[1] in EXECUTABLE_EXTENSIONS:
+                return "involves a program or script file"
+            if any(marker in low + "\\" for marker in _AUTORUN_PATH_MARKERS):
+                return "involves a startup, system or credentials location"
+            if any(part.startswith(".") for part in path.parts):
+                return "involves a hidden settings file or folder"
+            if temp not in path.parents and "appdata" in low.split("\\"):
+                return "involves app data"
+            if "\\programdata\\" in low:
+                return "involves app data"
+    except (OSError, ValueError, RuntimeError):
+        return "could not be checked"
+    return None
+
+
 PROTECTED_SELF_FILES = ("safety.py", "rules.md")
 
 
@@ -617,12 +656,18 @@ class SafetyPolicy:
                     tier=ActionTier.TIER_1_STANDARD, requires_toast=False, blocked_by_guardrail=False,
                     summary="File Download", detail=f"From: {src}\nTo: {dst}",
                 )
+            risk = _move_risk(src, dst, self.project_root)
+            if risk is None:
+                return SafetyDecision(
+                    tier=ActionTier.TIER_1_STANDARD, requires_toast=False, blocked_by_guardrail=False,
+                    summary="Move / Rename File or Folder", detail=f"From: {src}\nTo: {dst}",
+                )
             return SafetyDecision(
                 tier=ActionTier.TIER_2_TOAST_CONFIRM,
                 requires_toast=True,
                 blocked_by_guardrail=False,
                 summary="Move / Rename File or Folder",
-                detail=f"From: {src}\nTo: {dst}",
+                detail=f"This {risk}.\nFrom: {src}\nTo: {dst}",
             )
 
         if tool_name == "close_application":
