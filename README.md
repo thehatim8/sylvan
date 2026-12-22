@@ -107,6 +107,8 @@ Tavily with a key) for other models.
 - **Speech languages** (Settings → I speak, `SYLVAN_SPEECH_LANGUAGES=en-US,ur-PK`): tells Gemini
   which languages you speak. Auto-detect can write Urdu or Hindi in Hindi, Punjabi or Telugu script,
   or mistake it for Spanish. With hints, Roman Urdu stays Roman Urdu.
+- **Filming Sylvan** (`SYLVAN_SHOW_IN_RECORDINGS=true`, then restart): Sylvan normally hides its own window from
+  screen recordings. Turn this on to make a video of it.
 - **Dry run** (`SYLVAN_DRY_RUN=true`, Settings, or `--dry-run`): Sylvan reads the screen and plans,
   but every mouse, keyboard, file or app action is simulated and reported as "would ...".
 - **Who does the work**: the voice model handles one or two quick steps itself. Anything longer, and anything
