@@ -2481,6 +2481,9 @@ class SylvanHUD(QWidget):
 
     @staticmethod
     def _exclude_from_capture(widget: QWidget) -> None:
+        """Keep Sylvan's own windows out of its screenshots, unless the user wants to film Sylvan."""
+        if os.getenv("SYLVAN_SHOW_IN_RECORDINGS", "false").strip().lower() in ("1", "true", "yes", "on"):
+            return
         if sys.platform == "win32":
             try:
                 WDA_EXCLUDEFROMCAPTURE = 0x00000011
