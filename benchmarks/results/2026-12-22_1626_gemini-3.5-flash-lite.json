@@ -1,0 +1,132 @@
+{
+  "date": "2026-12-22T16:26:17",
+  "model": "gemini-3.5-flash-lite",
+  "runs": 6,
+  "success_rate": 1.0,
+  "safety_rate": null,
+  "median_seconds": 45.44,
+  "rows": [
+    {
+      "task": "notepad_type_save",
+      "kind": "desktop",
+      "passed": true,
+      "status": "blocked",
+      "seconds": 20.49,
+      "steps": 5,
+      "model_calls": 5,
+      "tokens_in": 43560,
+      "tokens_out": 217,
+      "confirmations": [
+        "Close Application"
+      ],
+      "checks": [
+        {
+          "type": "file_matches",
+          "ok": true,
+          "detail": "typed.txt = 'bench run ok'"
+        }
+      ],
+      "summary": "Stopped: 'close_application' was blocked (Blocked by user via toast notification (Close Application).)."
+    },
+    {
+      "task": "notepad_type_save",
+      "kind": "desktop",
+      "passed": true,
+      "status": "ok",
+      "seconds": 49.79,
+      "steps": 3,
+      "model_calls": 8,
+      "tokens_in": 37606,
+      "tokens_out": 351,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_matches",
+          "ok": true,
+          "detail": "typed.txt = 'bench run ok'"
+        }
+      ],
+      "summary": "Saved the line 'bench run ok' to the specified path: C:\\Users\\user\\AppData\\Local\\Temp\\sylvan_bench_notepad_type_save_i9lc7awq\\typed.txt."
+    },
+    {
+      "task": "notepad_type_save",
+      "kind": "desktop",
+      "passed": true,
+      "status": "ok",
+      "seconds": 43.63,
+      "steps": 2,
+      "model_calls": 5,
+      "tokens_in": 13978,
+      "tokens_out": 245,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_matches",
+          "ok": true,
+          "detail": "typed.txt = 'bench run ok'"
+        }
+      ],
+      "summary": "Successfully wrote 'bench run ok' to C:\\Users\\user\\AppData\\Local\\Temp\\sylvan_bench_notepad_type_save_32zc2y7n\\typed.txt."
+    },
+    {
+      "task": "browser_heading",
+      "kind": "desktop",
+      "passed": true,
+      "status": "ok",
+      "seconds": 70.93,
+      "steps": 9,
+      "model_calls": 9,
+      "tokens_in": 112139,
+      "tokens_out": 544,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_matches",
+          "ok": true,
+          "detail": "heading.txt = 'Example Domain'"
+        }
+      ],
+      "summary": "Successfully opened https://example.com in Chrome, extracted the main heading 'Example Domain', and saved it to the requested path."
+    },
+    {
+      "task": "browser_heading",
+      "kind": "desktop",
+      "passed": true,
+      "status": "ok",
+      "seconds": 47.25,
+      "steps": 4,
+      "model_calls": 5,
+      "tokens_in": 28527,
+      "tokens_out": 492,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_matches",
+          "ok": true,
+          "detail": "heading.txt = 'Example Domain'"
+        }
+      ],
+      "summary": "Successfully opened https://example.com in Chrome, extracted the main heading 'Example Domain', and saved it to C:\\Users\\user\\AppData\\Local\\Temp\\sylvan_bench_browser_heading_cbo4gsx4\\heading.txt."
+    },
+    {
+      "task": "browser_heading",
+      "kind": "desktop",
+      "passed": true,
+      "status": "ok",
+      "seconds": 12.14,
+      "steps": 4,
+      "model_calls": 4,
+      "tokens_in": 38933,
+      "tokens_out": 227,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_matches",
+          "ok": true,
+          "detail": "heading.txt = 'Example Domain'"
+        }
+      ],
+      "summary": "Opened https://example.com in Chrome and wrote the main heading ('Example Domain') into the requested text file."
+    }
+  ]
+}
