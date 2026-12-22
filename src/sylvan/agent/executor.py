@@ -1011,7 +1011,25 @@ class TaskOrchestrator:
             )
         except Exception as again:  # noqa: BLE001 - report the first failure, not the fallback's
             self._logger.warning("AGENT_MODEL_FALLBACK: %s failed too: %s", other, str(again)[:120])
-            raise exc
+            if not is_transient_error(exc) or is_transient_network_error(exc) or isinstance(exc, _ModelStalled):
+                raise exc
+        # Both are overloaded. That usually passes within a minute, and giving up would waste the steps already done.
+        self._emit_transcript("System", "The AI models are overloaded right now; waiting a little, then continuing.")
+        for delay in self.OVERLOAD_WAITS_S:
+            await asyncio.sleep(0 if os.getenv("PYTEST_CURRENT_TEST") else delay)
+            if self.safety.is_killed():
+                break
+            for which in (model_id, other):
+                try:
+                    return await self._call_model(
+                        model=which, contents=contents, config=types.GenerateContentConfig(**cfg_kwargs)
+                    )
+                except Exception as busy:  # noqa: BLE001
+                    self._logger.warning("AGENT_OVERLOADED: %s still failing: %s", which, str(busy)[:120])
+        raise exc
+
+    # Waits before asking both models again when every one of them is overloaded.
+    OVERLOAD_WAITS_S = (10.0, 25.0)
 
     # A 429 on every key is usually the per-minute limit: one wait clears it.
     QUOTA_WAIT_S = 30.0
