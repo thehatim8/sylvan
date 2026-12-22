@@ -818,7 +818,7 @@ def _build_tool_declarations(non_blocking: bool = True) -> list[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="run_powershell",
-            description="Execute a PowerShell command (requires Allow/Block toast).",
+            description="Execute a PowerShell command. Interrupts the user with an Allow/Block toast every time, so only for what no other tool can do; read_file, list_directory and write_file need no approval.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={"command": types.Schema(type=types.Type.STRING)},
