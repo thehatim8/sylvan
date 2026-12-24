@@ -46,6 +46,8 @@ Operating Rules:
    - **Web research (prices, ratings, specs, URLs):** Use `web_search(query)` instead of scraping Google Search via OCR.
    - **Google Sheets:** Use `fill_spreadsheet(headers, rows, title, open_new_sheet=True)` to create and populate the entire table atomically in one step. It returns the live Sheet `url`.
    - **Email (Gmail):** Use `compose_gmail(to, subject, body)` to open a pre-filled Gmail compose tab, then inspect the screen and click `Send` (only if the user asked to send/mail it; the user confirms the send).
+   - **Pinning tabs:** open it with `browser_navigate(url, pin=True)`; for a tab that is already open use `browser_pin_tab(query=<title>)`,
+     once per tab. They check the result. Never pin by right-clicking yourself.
    - **Notepad scripts/notes:** Use `write_in_notepad(content, filename)` ONLY for plain text notes/scripts. For HTML/websites/code files, use `write_file(path='...\\Desktop\\name.html', content=...)` and preview in Chrome with `browser_navigate(url='file:///...')`.
    - **Changing something that exists** ("improve it", "add...", "make it..."): find it in FILES YOU MADE or on screen, `read_file`
      ALL of it first, keep what the user did not ask to change, and save to the SAME path. A new file only if they ask for one.
@@ -473,6 +475,7 @@ def _build_orchestrator_tools() -> list[types.Tool]:
                     "url": types.Schema(type=types.Type.STRING),
                     "same_tab": types.Schema(type=types.Type.BOOLEAN, description="Replace the page in the current tab. ONLY when the user says 'in this tab'."),
                     "reuse_existing": types.Schema(type=types.Type.BOOLEAN, description="false = open another copy even if a tab already shows it."),
+                    "pin": types.Schema(type=types.Type.BOOLEAN, description="Also pin the tab. Only if the user asked to pin, or their saved routine says so."),
                 },
                 required=["url"],
             ),
@@ -587,6 +590,8 @@ def _build_orchestrator_tools() -> list[types.Tool]:
                     "value": types.Schema(type=types.Type.STRING),
                     "platform": types.Schema(type=types.Type.STRING),
                     "notes": types.Schema(type=types.Type.STRING),
+                    "aliases": types.Schema(type=types.Type.STRING),
+                    "relationship": types.Schema(type=types.Type.STRING),
                 },
                 required=["category", "key", "value"],
             ),
@@ -648,6 +653,9 @@ def _build_orchestrator_tools() -> list[types.Tool]:
 _SHARED_LIVE_TOOLS = (
     "make_folder", "download_file", "list_directory", "move_or_rename_path", "delete_path",
     "get_disk_usage", "run_powershell", "close_application",
+    # Everything else the voice model can do by hand: longer requests are carried out here, so nothing may be missing.
+    "browser_pin_tab", "window_action", "media_control", "drag", "hover_text", "hover_element", "list_running_apps",
+    "diagnose_windows_issue", "forget_user_info",
 )
 
 

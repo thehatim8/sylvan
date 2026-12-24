@@ -145,6 +145,74 @@ async def test_cdp_and_extension_get_new_tab_too(monkeypatch):
     assert nav.await_args.kwargs["new_tab"] is True
 
 
+# ---------------------------------------------------------------- pinning and menus
+
+
+def _pin_setup(monkeypatch, works=True):
+    tabs = [{"index": i + 1, "title": t, "x": 100 * i, "y": 10, "selected": i == 2, "pinned": False}
+            for i, t in enumerate(("0:04:30 | Jibble - Dashboard", "Trello", "Gemini"))]
+    clicks = []
+
+    def click(x, y, _n=1, button="left", *_a):
+        clicks.append((x, y, button))
+        if (x, y) == (555, 300) and works:
+            next(t for t in tabs if t["x"] == clicks[-2][0])["pinned"] = True
+
+    monkeypatch.setattr(A, "get_chrome_tabs_uia", lambda _n=50: [dict(t) for t in tabs])
+    monkeypatch.setattr(A, "find_menu_item_uia", lambda _w: {"name": "Pin", "x": 555, "y": 300})
+    monkeypatch.setattr(A, "_human_click", click)
+    return _actions(), tabs
+
+
+@pytest.mark.asyncio
+async def test_pinning_is_checked_not_assumed(monkeypatch):
+    actions, tabs = _pin_setup(monkeypatch)
+    for name in ("Jibble", "Trello", ""):
+        assert (await actions.browser_pin_tab(name))["status"] == "ok"
+    assert all(t["pinned"] for t in tabs)
+    actions, tabs = _pin_setup(monkeypatch, works=False)
+    res = await actions.browser_pin_tab("Trello")
+    assert res["status"] == "error" and "still not pinned" in res["detail"]
+
+
+@pytest.mark.asyncio
+async def test_after_a_right_click_the_menu_item_wins_over_a_similar_name_elsewhere(monkeypatch):
+    actions, clicked = _actions(), []
+    actions.registry.update([{"id": 1, "type": "Button", "name": "Downloads - pinned", "x": 1807, "y": 163}], window_title="")
+    monkeypatch.setattr(A, "find_menu_item_uia", lambda words: {"name": "Pin", "x": 300, "y": 220} if words == ("Pin",) else None)
+    monkeypatch.setattr(A, "grab_raw_screen", lambda: None)
+    monkeypatch.setattr(A, "find_text_in_image", lambda *_a, **_k: None)
+    monkeypatch.setattr(A.pyautogui, "click", lambda **k: clicked.append((k["x"], k["y"])))
+    A._human_click(248, 20, 1, "right")
+    await actions.click_text("Pin")
+    assert clicked == [(248, 20), (300, 220)]
+    await actions.click_text("Downloads")  # the menu is closed again: names on screen count as before
+    assert clicked[-1] == (1807, 163)
+
+
+def test_same_window_despite_clock_counter_or_invisible_mark():
+    same = A.same_window_title
+    assert same("\u200eGoogle Gemini - Google Chrome", "Google Gemini - Google Chrome")
+    assert same("0:04:30 | Jibble - Google Chrome", "0:04:39 | Jibble - Google Chrome")
+    assert same("(3) WhatsApp", "WhatsApp") and not same("Report 1 - Word", "Report 2 - Word")
+    assert not same("invoice (1).pdf - Adobe", "invoice (2).pdf - Adobe") and not same("Call 10:30 - Word", "Call 11:30 - Word")
+
+
+def test_the_task_agent_can_do_everything_the_voice_model_does_by_hand():
+    from sylvan.agent.executor import _build_orchestrator_tools
+    from sylvan.live.client import _build_tool_declarations
+
+    def names(tools):
+        return {d.name: set((d.parameters.properties or {}) if d.parameters else {}) for t in tools for d in t.function_declarations or []}
+
+    voice, agent = names(_build_tool_declarations(non_blocking=False)), names(_build_orchestrator_tools())
+    # Only the running voice session can do these; click_at has click_normalized instead.
+    session_only = {"execute_complex_task", "think_through", "get_recent_actions", "set_watch_screen", "start_automated_task",
+                    "stop_automated_task", "list_automated_tasks", "start_chat_responder", "click_at", "move_cursor"}
+    assert set(voice) - set(agent) == session_only
+    assert {n: voice[n] - agent[n] for n in voice if n in agent and voice[n] - agent[n]} == {}
+
+
 # ---------------------------------------------------------------- files
 
 
@@ -491,3 +559,74 @@ def test_a_damaged_profile_is_kept_aside_not_replaced(tmp_path):
     UserProfile(tmp_path / "p.json").remember("preference", "a", "b")
     saved = list(tmp_path.glob("p.unreadable-*.json"))
     assert len(saved) == 1 and "wife" in saved[0].read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------- closing
+
+
+def test_sylvan_always_closes_even_when_its_shutdown_hangs():
+    import subprocess
+    import sys
+
+    code = "import time\nfrom sylvan.main import _exit_within\n_exit_within(0.3)\ntime.sleep(60)"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=40,
+                          cwd=Path(__file__).resolve().parents[1] / "src")
+    assert done.returncode == 0
+
+
+def test_a_pinned_tab_is_recognized_whatever_chrome_adds_to_its_label():
+    from sylvan.windows.uia import is_pinned_label
+
+    assert is_pinned_label("Inbox - Gmail - Pinned") and is_pinned_label("Chart - Pinned - High memory usage - 933 MB")
+    assert not is_pinned_label("My pinned recipes") and not is_pinned_label("How to use pinned - Blog")
+
+
+def test_the_menu_item_itself_beats_one_that_only_starts_with_the_word():
+    from sylvan.windows.uia import menu_item_rank
+
+    assert menu_item_rank("&Copy\tCtrl+C", ("copy",)) == 0 and menu_item_rank("Copy as path", ("copy",)) == 1
+    assert menu_item_rank("Copyright", ("copy",)) is None and menu_item_rank("Downloads - pinned", ("pin",)) is None
+
+
+@pytest.mark.asyncio
+async def test_pinning_that_cannot_be_confirmed_is_not_called_done(monkeypatch):
+    actions, tabs = _pin_setup(monkeypatch)
+    scans = iter([[dict(t) for t in tabs]])
+    monkeypatch.setattr(A, "get_chrome_tabs_uia", lambda _n=50: next(scans, []))
+    res = await actions.browser_pin_tab("Trello")
+    assert res["status"] == "error" and "could not be read" in res["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("works", [True, False])
+async def test_the_task_agent_pins_through_its_own_tool_calls(monkeypatch, works):
+    from sylvan.agent.executor import _SHARED_LIVE_TOOLS
+
+    steps = [("browser_navigate", {"url": "https://gemini.google.com/", "pin": True}), ("browser_pin_tab", {"query": "Jibble"}),
+             ("browser_pin_tab", {"query": "Trello"})]
+    seen = []
+
+    async def generate(*, model, contents, config=None):
+        seen.append(str(contents))
+        return _answer(*steps.pop(0)) if steps else _answer(model=model)
+
+    orch, _said = _orchestrator("gemini-3.5-flash-lite", generate)
+    assert all(callable(getattr(orch.actions, name, None)) for name in _SHARED_LIVE_TOOLS)
+    orch.actions, tabs = _pin_setup(monkeypatch, works=works)
+    monkeypatch.setattr(A, "_bring_window_to_front", lambda _q: "Gemini - Google Chrome")
+    await orch.run("open https://gemini.google.com/ and pin all the tabs")
+    assert not steps and all(t["pinned"] is works for t in tabs)
+    assert any("NOT pinned" in text for text in seen) is not works
+
+
+@pytest.mark.parametrize("label, page, terms", [
+    ("Inbox - a@b.com - Gmail - Pinned - Memory usage - 120 MB", "Inbox - a@b.com - Gmail", ["gmail"]),
+    ("Board | Trello - High memory usage - 1.2 GB", "Board | Trello", ["trello"]),
+    ("0:04:30 | Jibble - Dashboard - Pinned", "0:04:30 | Jibble - Dashboard", ["jibble"]),
+    ("Song - YouTube - Audio playing - Pinned", "Song - YouTube", ["youtube"]),
+])
+def test_an_open_tab_is_recognized_despite_what_chrome_adds(label, page, terms):
+    from sylvan.windows.uia import page_title_of_tab
+
+    assert page_title_of_tab(label) == page and A.tab_title_matches_site(label, terms)
+    assert page_title_of_tab("How to reduce memory usage") == "How to reduce memory usage"

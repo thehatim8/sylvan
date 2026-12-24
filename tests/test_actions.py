@@ -1600,7 +1600,7 @@ async def test_browser_pin_tab_pins_unpins_and_is_idempotent(monkeypatch):
         {"index": 1, "title": "Inbox - Gmail - Pinned", "x": 120, "y": 20, "selected": False, "pinned": True},
         {"index": 2, "title": "Jibble - Dashboard", "x": 340, "y": 20, "selected": True, "pinned": False},
     ]
-    monkeypatch.setattr("sylvan.windows.actions.get_chrome_tabs_uia", lambda _m=50: list(sample_tabs))
+    monkeypatch.setattr("sylvan.windows.actions.get_chrome_tabs_uia", lambda _m=50: [dict(t) for t in sample_tabs])
 
     # 1. Idempotent skip when already pinned
     res_already = await actions.browser_pin_tab(query="Inbox", pinned=True)
@@ -1609,7 +1609,14 @@ async def test_browser_pin_tab_pins_unpins_and_is_idempotent(monkeypatch):
 
     # 2. Pin active/selected tab via UIA context menu
     clicks = []
-    monkeypatch.setattr("pyautogui.click", lambda **kw: clicks.append((kw["x"], kw["y"], kw["button"])))
+
+    def _click(**kw):
+        clicks.append((kw["x"], kw["y"], kw["button"]))
+        if kw["button"] == "left":  # the menu item: the right-clicked tab changes, as in Chrome
+            tab = next(t for t in sample_tabs if t["x"] == clicks[-2][0])
+            tab["pinned"] = not tab["pinned"]
+
+    monkeypatch.setattr("pyautogui.click", _click)
     monkeypatch.setattr(
         "sylvan.windows.actions.find_menu_item_uia",
         lambda labels: {"name": labels[0].title(), "x": 360, "y": 140},
@@ -2100,7 +2107,7 @@ async def test_browser_pin_tab_symmetric_left_crop_and_upscaled_ocr(monkeypatch)
     monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _q: "Google Chrome")
     monkeypatch.setattr(
         "sylvan.windows.actions.get_chrome_tabs_uia",
-        lambda _m=50: [{"index": 1, "title": "Google Gemini", "x": 1850, "y": 20, "selected": True, "pinned": False}],
+        lambda _m=50: [{"index": 1, "title": "Google Gemini", "x": 1850, "y": 20, "selected": True, "pinned": len(clicks) > 1}],
     )
     monkeypatch.setattr("sylvan.windows.actions.find_menu_item_uia", lambda _labels: None)
     monkeypatch.setattr(
@@ -2138,7 +2145,7 @@ async def test_browser_pin_tab_uia_hit(monkeypatch):
     monkeypatch.setattr("sylvan.windows.actions._bring_window_to_front", lambda _q: "Google Chrome")
     monkeypatch.setattr(
         "sylvan.windows.actions.get_chrome_tabs_uia",
-        lambda _m=50: [{"index": 1, "title": "Gmail", "x": 300, "y": 20, "selected": True, "pinned": False}],
+        lambda _m=50: [{"index": 1, "title": "Gmail", "x": 300, "y": 20, "selected": True, "pinned": len(clicks) > 1}],
     )
     monkeypatch.setattr("sylvan.windows.actions.find_menu_item_uia", lambda _labels: {"name": "Pin", "x": 340, "y": 210})
     monkeypatch.setattr(
