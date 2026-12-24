@@ -71,7 +71,8 @@ class BrowserExtensionBridge:
             return not bool(closed)
         state = getattr(self._ws, "state", None)
         if state is not None:
-            return "OPEN" in str(state).upper()
+            # Not str(state): from Python 3.11 on, that gives "1" instead of "State.OPEN".
+            return str(getattr(state, "name", state)).upper() == "OPEN"
         return True
 
     async def _handle_client(self, websocket: Any) -> None:
