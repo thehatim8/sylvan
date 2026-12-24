@@ -170,6 +170,48 @@ def grab_raw_screen() -> Image.Image:
         return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
 
+_BROWSER_TITLE_ENDS = ("google chrome", "microsoft edge", "microsoft\u200b edge", "brave")
+
+
+def is_browser_title(title: str) -> bool:
+    return title.lower().endswith(_BROWSER_TITLE_ENDS)
+
+
+def window_picture_rect(hwnd: int, title: str) -> Optional[tuple[int, int, int, int]]:
+    """Screen rect to photograph for a window; for a browser only its page (no tabs, bookmarks or address).
+
+    None when a browser's page area can't be found: these pictures get sent to people, so open tabs must not slip in.
+    """
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    if is_browser_title(title):
+        from sylvan.windows.uia import find_page_rect
+
+        best = find_page_rect(hwnd)
+        if best is None:
+            return None
+    else:
+        rect = wintypes.RECT()
+        # DWMWA_EXTENDED_FRAME_BOUNDS: the visible edge, without the invisible border GetWindowRect includes.
+        if ctypes.windll.dwmapi.DwmGetWindowAttribute(wintypes.HWND(hwnd), 9, ctypes.byref(rect), ctypes.sizeof(rect)) != 0:
+            user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect))
+        best = (rect.left, rect.top, rect.right, rect.bottom)
+    # Stay on the desktop: a maximised window's frame hangs a few pixels over the edge.
+    vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+    vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+    left, top = max(best[0], vx), max(best[1], vy)
+    right, bottom = min(best[2], vx + vw), min(best[3], vy + vh)
+    return (left, top, right, bottom) if right - left > 20 and bottom - top > 20 else None
+
+
+def grab_rect(rect: tuple[int, int, int, int]) -> Image.Image:
+    left, top, right, bottom = rect
+    with mss.mss() as sct:
+        raw = sct.grab({"left": left, "top": top, "width": right - left, "height": bottom - top})
+        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+
 def capture_screen_jpeg(
     max_width: int = 1280,
     max_height: int = 720,

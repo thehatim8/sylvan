@@ -5,23 +5,38 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import ctypes.wintypes
+import io
+import json
+import logging
 import os
 import re
 import shutil
 import subprocess
+import sys
 import time
+import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import urlencode
 
 import pyautogui
 import pyperclip
 
 from sylvan.browser.cdp import ChromeCDPController
-from sylvan.config import SylvanConfig
+from sylvan.browser.extension_bridge import BrowserExtensionBridge
+from sylvan.config import PROJECT_ROOT, SylvanConfig
+from sylvan.integrations.google_workspace import GoogleWorkspaceClient
 from sylvan.memory.profile import UserProfile
-from sylvan.safety import SafetyPolicy, ToastCallback
+from sylvan.memory.recent_work import RecentWork
+from sylvan.memory.skills import SkillMemory
+from sylvan.windows import background, rich_clipboard
+from sylvan.safety import DRY_RUN_PREFIX, SafetyPolicy, ToastCallback, dry_run_result, is_send_click, is_shell_target
 from sylvan.windows.ocr import extract_ocr_lines, extract_screen_text, find_text_in_image
 from sylvan.windows.screen import (
+    grab_rect,
+    is_browser_title,
+    window_picture_rect,
     ScreenCapture,
     encode_image_to_jpeg,
     get_active_window_title,
@@ -30,12 +45,16 @@ from sylvan.windows.screen import (
     is_sensitive_window,
 )
 from sylvan.windows.uia import (
+    _find_target_hwnd_excluding_self,
     ELEMENT_REGISTRY,
     ElementRegistry,
     find_editable_controls_uia,
     find_menu_item_uia,
+    page_title_of_tab,
     get_active_window_summary,
+    get_chrome_address_bar_url,
     get_chrome_tabs_uia,
+    get_focused_text_field,
 )
 from sylvan.windows.vision_grounding import locate_visual_target
 
@@ -114,6 +133,7 @@ def _set_master_mute(muted: bool) -> tuple[int, bool]:
 
 def _paste_preserving_clipboard(text: str) -> None:
     """Paste text via clipboard while preserving the user's previous clipboard contents."""
+    attachments = rich_clipboard.save_attachments()  # a copied file or picture must survive typing a caption or name
     old_clip: Optional[str] = None
     try:
         old_clip = pyperclip.paste()
@@ -125,7 +145,9 @@ def _paste_preserving_clipboard(text: str) -> None:
         pyautogui.hotkey("ctrl", "v")
         time.sleep(0.16)
     finally:
-        if old_clip is not None:
+        if attachments:
+            rich_clipboard.restore_attachments(attachments)
+        elif old_clip is not None:
             try:
                 pyperclip.copy(old_clip)
             except Exception:
@@ -137,23 +159,48 @@ def _normalize_mouse_button(button: str) -> str:
     return b if b in ("left", "right", "middle") else "left"
 
 
-def _human_click(x: int, y: int, clicks: int = 1, button: str = "left", pass_button_args: bool = True) -> None:
+def same_window_title(a: str, b: str) -> bool:
+    """Whether two titles are the same window: invisible marks and a leading unread count "(3)" or clock do not count.
+
+    Only at the start: "invoice (1).pdf" and "invoice (2).pdf" are different documents.
+    """
+    def _norm(title: str) -> str:
+        text = "".join(ch for ch in str(title or "") if unicodedata.category(ch) != "Cf")
+        text = re.sub(r"^\s*(?:\(\d+\+?\)|\d{1,3}:\d{2}(?::\d{2})?)(?=\s)", " ", text)
+        return " ".join(text.split()).lower()
+
+    return a == b or _norm(a) == _norm(b)
+
+
+# When the last click was a right-click: a context menu is probably open, and the next click is meant for it.
+_MENU_OPEN_S = 20.0
+_last_right_click = [0.0]
+
+
+def _human_click(
+    x: int, y: int, clicks: int = 1, button: str = "left", pass_button_args: bool = True, background_ok: bool = True
+) -> None:
     """Move cursor slightly, then perform a held mouseDown/mouseUp click for DirectX/Roblox/Electron compatibility."""
     btn = _normalize_mouse_button(button)
+    _last_right_click[0] = time.monotonic() if btn == "right" else 0.0
     if not getattr(pyautogui.click, "__module__", "").startswith("pyautogui"):
         if pass_button_args:
             pyautogui.click(x=x, y=y, clicks=clicks, button=btn)
         else:
             pyautogui.click(x=x, y=y)
         return
-    pyautogui.moveTo(x, y)
-    time.sleep(0.03)
-    for i in range(max(1, int(clicks))):
-        pyautogui.mouseDown(x=x, y=y, button=btn)
-        time.sleep(0.035)
-        pyautogui.mouseUp(x=x, y=y, button=btn)
-        if i + 1 < clicks:
-            time.sleep(0.06)
+    # Background mode: activate the control through UI Automation, pointer untouched.
+    if background_ok and background.try_background_click(x, y, btn, clicks):
+        return
+    with background.PointerRestore():
+        pyautogui.moveTo(x, y)
+        time.sleep(0.03)
+        for i in range(max(1, int(clicks))):
+            pyautogui.mouseDown(x=x, y=y, button=btn)
+            time.sleep(0.035)
+            pyautogui.mouseUp(x=x, y=y, button=btn)
+            if i + 1 < clicks:
+                time.sleep(0.06)
 
 
 def _press_key_reliable(key: str) -> None:
@@ -254,6 +301,108 @@ def _uipi_block_reason(x: Optional[int] = None, y: Optional[int] = None) -> Opti
     return None
 
 
+_NOTEPAD_KEEP_EXTENSIONS = frozenset({
+    ".txt", ".md", ".html", ".htm", ".css", ".js", ".json", ".csv", ".xml", ".svg",
+    ".py", ".ini", ".log", ".yaml", ".yml", ".sql", ".ts",
+})
+
+_CONTEXT_KEYBOARD_TOOLS = frozenset({"type_text", "type_into_text", "type_into_element", "browser_type", "press_hotkey"})
+_CONTEXT_CLICK_TOOLS = frozenset({"click_text", "click_visual", "click_element", "browser_click"})
+
+
+def _process_and_title_for_hwnd(hwnd: int) -> tuple[str, str]:
+    """Return (process exe name, window title) for a top-level window handle."""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    if not hwnd:
+        return "", ""
+    pid = ctypes.c_ulong(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    title = ""
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length > 0:
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+    proc_name = ""
+    if pid.value:
+        hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if hproc:
+            try:
+                size = ctypes.c_ulong(1024)
+                pbuf = ctypes.create_unicode_buffer(1024)
+                if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(size)):
+                    proc_name = os.path.basename(pbuf.value).lower()
+            finally:
+                kernel32.CloseHandle(hproc)
+    return proc_name, title
+
+
+def _get_process_and_title_at_point(x: int, y: int) -> tuple[str, str]:
+    """Return (process exe name, window title) of the top-level window under screen point (x, y)."""
+    if sys.platform != "win32":
+        return "", ""
+    user32 = ctypes.windll.user32
+    child = user32.WindowFromPoint(ctypes.wintypes.POINT(int(x), int(y)))
+    if not child:
+        return "", ""
+    hwnd = user32.GetAncestor(child, 2) or child  # GA_ROOT
+    return _process_and_title_for_hwnd(hwnd)
+
+
+def _scroll_target_window(clicks: int) -> None:
+    """Scroll under the cursor, unless the cursor is over Sylvan's own windows (HUD, toast, overlay):
+    then scroll the centre of the window Sylvan acts on, so "scroll down" typed in the HUD scrolls the app."""
+    if sys.platform != "win32":
+        pyautogui.scroll(clicks)
+        return
+    user32 = ctypes.windll.user32
+    pt = ctypes.wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    child = user32.WindowFromPoint(pt)
+    hwnd = (user32.GetAncestor(child, 2) or child) if child else 0
+    pid = ctypes.c_ulong(0)
+    if hwnd:
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not hwnd or pid.value != os.getpid():
+        pyautogui.scroll(clicks)
+        return
+    from sylvan.windows.uia import _find_target_hwnd_excluding_self
+
+    target = _find_target_hwnd_excluding_self()
+    rect = ctypes.wintypes.RECT()
+    if not target or not user32.GetWindowRect(target, ctypes.byref(rect)):
+        pyautogui.scroll(clicks)
+        return
+    user32.SetForegroundWindow(target)
+    time.sleep(0.08)
+    cx, cy = (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
+    old = (pt.x, pt.y)
+    pyautogui.moveTo(cx, cy)
+    pyautogui.scroll(clicks)
+    pyautogui.moveTo(*old)
+
+
+def _get_target_process_and_title() -> tuple[str, str]:
+    """Return (process exe name, window title) of the window Sylvan is acting on (skipping its own HUD)."""
+    if sys.platform != "win32":
+        return "", ""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    hwnd = user32.GetForegroundWindow()
+    pid = ctypes.c_ulong(0)
+    if hwnd:
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not hwnd or pid.value == os.getpid():
+        from sylvan.windows.uia import _find_target_hwnd_excluding_self
+
+        hwnd = _find_target_hwnd_excluding_self()
+        pid = ctypes.c_ulong(0)
+        if hwnd:
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return _process_and_title_for_hwnd(hwnd) if hwnd else ("", "")
+
+
 def _get_target_window_title() -> str:
     """Return foreground window title, skipping Sylvan's own HUD/Toast/Overlay if focused."""
     title = get_active_window_title()
@@ -274,6 +423,146 @@ def _get_target_window_title() -> str:
     except Exception:
         pass
     return title
+
+
+_USERS_PATH_RE = re.compile(r"^([A-Za-z]):[\\/]+users[\\/]+([^\\/]+)(?:[\\/]+(.*))?$", re.IGNORECASE)
+
+
+def fix_guessed_home_path(path: str) -> str:
+    """Map C:\\Users\\<guessed name>\\... to the real home folder when that user folder doesn't exist.
+
+    The model guesses the Windows user name from email handles (e.g. 'Hateem' for 'Hatim').
+    """
+    raw = str(path or "").strip()
+    m = _USERS_PATH_RE.match(raw)
+    if not m or m.group(2).lower() in {"public", "default", "all users", "default user"}:
+        return path
+    if Path(f"{m.group(1)}:/Users/{m.group(2)}").exists():
+        return path
+    rest = (m.group(3) or "").strip("\\/")
+    return str(Path.home() / rest) if rest else str(Path.home())
+
+
+def _rename_google_sheet_blocking(title: str) -> bool:
+    """Rename the frontmost Google Sheet via File > Rename (Alt+/ menu search). True once the window title shows it."""
+    want = title.strip().lower()
+
+    def _title_ok() -> bool:
+        return want in (_get_target_window_title() or "").lower()
+
+    for _ in range(25):  # wait (up to ~5s) for the Sheets page itself, not just the tab, to be ready
+        if "google sheets" in (_get_target_window_title() or "").lower():
+            break
+        time.sleep(0.2)
+    for _attempt in range(2):
+        _bring_window_to_front("Google Sheets")
+        time.sleep(0.15)
+        _press_key_reliable("escape")
+        time.sleep(0.1)
+        pyautogui.hotkey("alt", "/")  # Sheets "Search the menus"
+        time.sleep(0.7)
+        _paste_preserving_clipboard("Rename")
+        time.sleep(0.9)
+        _press_key_reliable("enter")  # File > Rename focuses the title box with its text selected
+        time.sleep(0.6)
+        pyautogui.hotkey("ctrl", "a")
+        time.sleep(0.1)
+        _paste_preserving_clipboard(title.strip())
+        time.sleep(0.2)
+        _press_key_reliable("enter")
+        for _ in range(10):
+            time.sleep(0.2)
+            if _title_ok():
+                return True
+    return _title_ok()
+
+
+_TITLE_SEPARATORS_RE = re.compile(r"\s+(?:-|\||\u2014|\u2013|\u00b7|\u2022)\s+")
+
+
+def tab_title_matches_site(title: str, terms: list[str]) -> bool:
+    """True when a Chrome tab title belongs to the site named by ``terms``.
+
+    Only the site-name part of the title counts: the term must END the last " - " / " | " / " \u2022 " segment
+    ("Board | Trello", "Photos on Unsplash") or BE the whole first segment ("Discord | #general",
+    "Instagram \u2022 Direct"). "Report - Google Sheets" is Google Sheets, not google.com, and
+    "Microsoft Teams" is not microsoft.com.
+    """
+    raw = page_title_of_tab(title).lower()
+    raw = re.sub(r"^(?:\(\d+\+?\)|\d{1,3}:\d{2}(?::\d{2})?)[\s|]*", "", raw)  # "(3) WhatsApp", "0:04:30 | Jibble"
+    if not raw:
+        return False
+    segments = [seg.strip() for seg in _TITLE_SEPARATORS_RE.split(raw)]
+    last, first = segments[-1], segments[0]
+    for term in terms:
+        t = term.strip().lower()
+        if t and (re.search(rf"(?:^|\s){re.escape(t)}$", last) or (len(segments) > 1 and first == t)):
+            return True
+    return False
+
+
+def same_site(tab_url: str, target_url: str) -> bool:
+    """Exact host match (ignoring www./m.), plus the same app on hosts that serve several (docs.google.com)."""
+    from urllib.parse import urlparse
+
+    def _norm(u: str) -> tuple[str, str]:
+        parsed = urlparse(u if "://" in u else f"https://{u}")
+        host = (parsed.hostname or "").lower()
+        for prefix in ("www.", "m."):
+            if host.startswith(prefix):
+                host = host[len(prefix):]
+        first = (parsed.path or "/").strip("/").split("/")[0].lower()
+        return host, first
+
+    tab_host, tab_first = _norm(tab_url)
+    target_host, target_first = _norm(target_url)
+    if not tab_host or tab_host != target_host:
+        return False
+    if target_host == "docs.google.com" and target_first and tab_first != target_first:
+        return False
+    return True
+
+
+_BLANK_TAB_TITLES = frozenset({"", "new tab", "about:blank", "untitled"})
+_BLANK_TAB_URLS = ("about:blank", "chrome://newtab", "chrome://new-tab-page", "edge://newtab")
+
+
+def _tab_title(window_title: str) -> str:
+    """The tab's own title: "(3) Inbox - Google Chrome" -> "inbox"."""
+    text = re.sub(r"\s+-\s+Google Chrome.*$", "", str(window_title or "").strip(), flags=re.I)
+    return re.sub(r"^\(\d+\)\s*", "", text).strip().lower()
+
+
+def is_blank_tab(title: str, url: str) -> bool:
+    """A new or empty tab: nothing is lost by loading a page in it."""
+    if url:
+        return url.strip().lower().startswith(_BLANK_TAB_URLS)
+    return bool(title) and _tab_title(title) in _BLANK_TAB_TITLES
+
+
+def same_address(shown: str, target: str) -> bool:
+    """Whether the address bar already shows this page (Chrome hides "https://", "www." and the last "/")."""
+    from urllib.parse import unquote
+
+    def _norm(text: str) -> str:
+        text = unquote(str(text or "").strip()).replace("\\", "/").lower()
+        text = re.sub(r"^(?:https?://|file:/*)", "", text)
+        return re.sub(r"^www\.", "", text).rstrip("/")
+
+    return bool(_norm(shown)) and _norm(shown) == _norm(target)
+
+
+def _wait_for_new_tab(before: str, timeout: float = 1.5) -> bool:
+    """After Ctrl+T: True once Chrome's front tab is no longer the one that was there."""
+    deadline = time.monotonic() + timeout
+    while True:
+        time.sleep(0.05)
+        now = _get_target_window_title()
+        if "chrome" in now.lower() and (_tab_title(now) != _tab_title(before) or is_blank_tab(now, "")):
+            time.sleep(0.1)
+            return True
+        if time.monotonic() > deadline:
+            return False
 
 
 def _bring_window_to_front(title_substring: str) -> Optional[str]:
@@ -484,6 +773,133 @@ def _is_browser_toolbar_query(text_query: str) -> bool:
     return any(term in cleaned for term in _BROWSER_TOOLBAR_TERMS)
 
 
+def _presses_plain_enter(tool_name: str, args: dict[str, Any]) -> bool:
+    if tool_name == "press_hotkey":
+        return [str(k).strip().lower() for k in args.get("keys", [])] in (["enter"], ["return"])
+    return tool_name in _CONTEXT_KEYBOARD_TOOLS and bool(args.get("press_enter"))
+
+
+def _search_unavailable(exc: Exception) -> bool:
+    """Quota used up, or this key's project may not use search at all: asking again gives the same answer."""
+    return any(t in str(exc).upper() for t in ("429", "RESOURCE_EXHAUSTED", "QUOTA", "403", "PERMISSION_DENIED"))
+
+
+_TEXT_BOX_RE = re.compile(
+    r"\b(?:type|write|add) (?:a|an|your|here|something)\b|\bask (?:anything|\w+)\b|\bmessage ?(?:\.\.|\u2026)"
+    r"|\b(?:text|input|message|search|comment|reply|caption) ?(?:box|field|bar|input|area)\b|\] Edit '|\(Edit\)",
+    re.IGNORECASE,
+)
+
+
+def _names_a_text_box(clicked: str) -> bool:
+    return bool(_TEXT_BOX_RE.search(clicked)) and not re.search(r"\b(button|icon|send|tab|link|menu)\b", clicked, re.IGNORECASE)
+
+
+def _foreground_pid() -> int:
+    try:
+        pid = ctypes.c_ulong(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(ctypes.windll.user32.GetForegroundWindow(), ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _clipboard_sequence() -> int:
+    """Windows' counter of clipboard changes (reading it does not open the clipboard)."""
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return 0
+    try:
+        return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+    except Exception:
+        return 0
+
+
+def _quote_field_text(text: str, limit: int = 120) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _describe_focused_field(field: dict[str, Any]) -> str:
+    """One sentence telling the agent where the text cursor is and what typing will do there."""
+    label = str(field.get("name") or field.get("type") or "text field")
+    value = str(field.get("value") or "")
+    if not field.get("readable", True):
+        return f"The text cursor is now in the field '{label}'."
+    if field.get("multiline"):
+        if not value.strip():
+            return f"The text cursor is now in the empty editor '{label}'; typing goes there."
+        return (
+            f"The text cursor is now in the editor '{label}' ({len(value)} chars already there); typing inserts at "
+            "the cursor."
+        )
+    if not value.strip():
+        return f"The text cursor is now in the field '{label}' (no readable text in it); type_text types there."
+    selected = str(field.get("selected") or "")
+    if selected and selected.strip() == value.strip():
+        return (
+            f"The text cursor is now in the field '{label}' with all of its text \"{_quote_field_text(value)}\" "
+            "selected: typing replaces it."
+        )
+    return (
+        f"The text cursor is now INSIDE the field '{label}', which already contains \"{_quote_field_text(value)}\". "
+        "Typing inserts at the cursor and does NOT replace that text: to replace it, use type_text(..., clear_first=true)."
+    )
+
+
+def _typed_into_middle(before: str, after: str, typed: str) -> bool:
+    """True when `typed` landed strictly inside existing text, e.g. 'Untitled prMurree Day Tripesentation'."""
+    before, typed = before.strip(), typed.strip()
+    if not before or not typed or typed in before:
+        return False
+    idx = after.find(typed)
+    if idx <= 0:
+        return False
+    head, tail = after[:idx], after[idx + len(typed):]
+    return bool(head.strip()) and bool(tail.strip()) and (head + tail).strip() == before
+
+
+def _select_current_line() -> None:
+    """Select a single-line field's whole text: End, then Shift+Home.
+
+    Sent with the extended-key flag: pyautogui sends Home/End as numpad keys, and with NumLock on Windows then
+    drops the Shift, so the caret just jumps to the start and the text is inserted there instead of replaced.
+    """
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        _press_key_reliable("end")
+        pyautogui.hotkey("shift", "home")
+        return
+    key = ctypes.windll.user32.keybd_event
+    ext, up = 0x1, 0x2
+    vk_shift, vk_home, vk_end = 0x10, 0x24, 0x23
+    key(vk_end, 0, ext, 0)
+    key(vk_end, 0, ext | up, 0)
+    time.sleep(0.03)
+    key(vk_shift, 0, 0, 0)
+    time.sleep(0.02)
+    key(vk_home, 0, ext, 0)
+    key(vk_home, 0, ext | up, 0)
+    time.sleep(0.02)
+    key(vk_shift, 0, up, 0)
+    time.sleep(0.03)
+
+
+# Canvas editors (Google Slides/Docs) take keystrokes through a hidden field that always reads as empty, and password
+# boxes read as dots. Reporting that as "Field now reads ''" told the agent its typing had failed when it had not.
+_UNREADABLE_NOTE = " This field does not expose its text, so check the screenshot to see that it landed."
+
+
+def _readback_is_blank(old_val: str, new_val: str, typed: str) -> bool:
+    """True when the field's value says nothing about whether `typed` went in."""
+    if not typed.strip() or typed.strip() in new_val:
+        return False
+    return new_val == old_val or not new_val.strip(" \t\r\n\u200b\ufeff\u2022\u25cf*")
+
+
+def _press_enter_after_typing() -> None:
+    time.sleep(0.05)
+    _press_key_reliable("enter")
+
+
 class WindowsActions:
     """Executes Tier 0-2 Windows actions on behalf of Gemini Live tool calls."""
 
@@ -504,9 +920,139 @@ class WindowsActions:
         self.on_screen_captured = on_screen_captured
         self.registry = registry or ELEMENT_REGISTRY
         self.chrome = ChromeCDPController()
+        self.extension_bridge = BrowserExtensionBridge(port=getattr(config, "extension_bridge_port", 9223))
+        self.google_workspace = GoogleWorkspaceClient()
         self.profile = profile or UserProfile()
+        self.skills = SkillMemory()
+        self.work = RecentWork()
+        self._held_write: Optional[tuple[float, str]] = None
         self.on_click = on_click
         self.genai_client = genai_client
+        self._enable_visual_verify: bool = not bool(os.getenv("PYTEST_CURRENT_TEST"))
+        self._last_dom_labels: dict[int, str] = {}
+        # Offline tests run inside a terminal, so real foreground lookup would misclassify; tests inject their own.
+        self.target_context_fn: Callable[[], tuple[str, str]] = (
+            (lambda: ("", "")) if os.getenv("PYTEST_CURRENT_TEST") else _get_target_process_and_title
+        )
+        self.point_context_fn: Callable[[int, int], tuple[str, str]] = (
+            (lambda _x, _y: ("", "")) if os.getenv("PYTEST_CURRENT_TEST") else _get_process_and_title_at_point
+        )
+
+    _clipboard_seq = 0
+
+    async def _capture_before_thumb(self) -> Any:
+        self._clipboard_seq = _clipboard_sequence()  # to tell whether this click copied something
+        if not self._enable_visual_verify:
+            return None
+        try:
+            return await asyncio.to_thread(_capture_viewport_thumb)
+        except Exception:
+            return None
+
+    async def _verify_visual_change(self, before_thumb: Any, delay: float = 0.18) -> tuple[Optional[bool], Optional[float]]:
+        if before_thumb is None or not self._enable_visual_verify:
+            return None, None
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            await asyncio.sleep(delay)
+        try:
+            after_thumb = await asyncio.to_thread(_capture_viewport_thumb)
+        except Exception:
+            return None, None
+        if after_thumb is None:
+            return None, None
+        delta = float(_thumb_mad(before_thumb, after_thumb))
+        return delta >= 0.4, round(delta, 2)
+
+    # Reading the focused field is one UIA call; never let a hung app stall a click or a keystroke on it.
+    FOCUSED_FIELD_TIMEOUT_S = 1.5
+
+    _focus_reader_warm: set[int] = set()  # processes whose accessibility tree has been asked for once
+
+    async def _focused_text_field(self) -> Optional[dict[str, Any]]:
+        """The text field that has keyboard focus (with its current text), or None."""
+        try:
+            field = await asyncio.wait_for(asyncio.to_thread(get_focused_text_field), self.FOCUSED_FIELD_TIMEOUT_S)
+            if os.getenv("PYTEST_CURRENT_TEST"):
+                return field
+            pid = _foreground_pid()
+            if field is None and pid not in WindowsActions._focus_reader_warm:
+                # Chrome and WhatsApp each build their accessibility tree on the first query, which comes back empty.
+                await asyncio.sleep(0.15)
+                field = await asyncio.wait_for(asyncio.to_thread(get_focused_text_field), self.FOCUSED_FIELD_TIMEOUT_S)
+            WindowsActions._focus_reader_warm.add(pid)
+            return field
+        except Exception:
+            return None
+
+    _NO_CHANGE_NOTE = (
+        " Note: screen barely changed—the click may have missed, hit the wrong item, or the target was already open. "
+        "Look at the screenshot before deciding; do not repeat the same click blindly."
+    )
+
+    async def _typed_outcome(self, detail: str, has_focus: bool) -> dict[str, Any]:
+        """Typing result plus the real name of the field (it was found by its on-screen text, which OCR can misread)."""
+        out: dict[str, Any] = {"status": "ok", "detail": detail}
+        field = await self._focused_text_field() if has_focus else None
+        if field is not None:
+            out["focused_field"] = {"type": field.get("type"), "name": field.get("name"), "multiline": field.get("multiline")}
+        return out
+
+    async def _copied_link(self, clicked: str) -> str:
+        """After clicking a 'Copy ...' control: the link it put on the clipboard, or ''.
+
+        Only a link is ever returned, so clicking 'Copy password' never hands a secret to the model.
+        """
+        if not re.search(r"\bcopy\b", clicked, re.IGNORECASE):
+            return ""
+        before = self._clipboard_seq
+        for _ in range(8):
+            if _clipboard_sequence() != before:
+                text = str(await asyncio.to_thread(pyperclip.paste) or "").strip()
+                if re.fullmatch(r"https?://\S{4,2000}", text):
+                    return text
+            await asyncio.sleep(0.15)
+        return ""
+
+    async def _click_outcome(
+        self,
+        detail: str,
+        changed: Optional[bool],
+        delta: Optional[float],
+        extra: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Build a click result, saying when the click put the text cursor into a field (and what the field holds).
+
+        Clicking a title, a search box or a form field barely changes the pixels, so "screen barely changed" used to
+        read as a miss, and the agent then typed into the middle of the existing text ("Untitled prMurree Day
+        Tripesentation"). Reading the focused control tells it what actually happened.
+        """
+        out: dict[str, Any] = {"status": "ok", **(extra or {})}
+        field = await self._focused_text_field()
+        if field is not None:
+            out["focused_field"] = {k: field.get(k) for k in ("type", "name", "value", "multiline")}
+            out["focused_field"]["value"] = str(field.get("value", ""))[:300]
+            detail += " " + _describe_focused_field(field)
+            if changed is False:
+                changed = True  # the caret landing in a field is the intended (tiny) change, not a miss
+        elif changed is False and _names_a_text_box(detail.split(" at (", 1)[0]):
+            # Only a thin caret appears, and some apps (WhatsApp) don't tell us which field has focus.
+            changed = None
+            detail += " A text box shows little change when clicked: go on and type or paste, then check it landed."
+        elif changed is False:
+            detail += self._NO_CHANGE_NOTE
+        try:
+            link = await self._copied_link(detail.split(" at (", 1)[0])
+        except Exception:
+            link = ""
+        if link:
+            out["copied_link"] = link
+            detail = f"{detail.split(' Note: screen barely changed', 1)[0]} Copied to the clipboard: {link}"
+            changed = True if changed is False else changed
+        out["detail"] = detail
+        if changed is not None:
+            out["screen_changed"] = changed
+            out["visual_delta"] = delta
+        return out
 
     def _notify_click(self, x: int, y: int) -> None:
         if self.on_click is not None:
@@ -515,14 +1061,99 @@ class WindowsActions:
             except Exception:
                 pass
 
-    async def _guard(self, tool_name: str, args: dict[str, Any]) -> Optional[dict[str, Any]]:
+    async def _guard_context(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Attach target window/process/label so the safety policy can judge Tier 1 calls in context."""
+        ctx = dict(args)
+        if tool_name in _CONTEXT_KEYBOARD_TOOLS or tool_name in _CONTEXT_CLICK_TOOLS:
+            try:
+                proc, title = await asyncio.to_thread(self.target_context_fn)
+                ctx["_target_process"] = proc
+                ctx["_target_window"] = title
+            except Exception:
+                pass
+        if tool_name == "click_element":
+            item = self.registry.get(int(args.get("element_id", -1)))
+            if item:
+                ctx["_target_label"] = str(item.get("name") or item.get("text") or "")
+        elif tool_name == "browser_click":
+            ctx["_target_label"] = self._last_dom_labels.get(int(args.get("element_id", -1)), "")
+        if _presses_plain_enter(tool_name, args):
+            await self._note_message_send(tool_name, args, ctx)
+        if self._pasted[1] and self._pasted[0] == str(ctx.get("_target_process", "")):
+            ctx["_attached"] = self._pasted[1]
+        return ctx
+
+    # (process, what) pasted with Ctrl+V and not sent yet, so the confirmation can name the attachment.
+    _pasted: tuple[str, str] = ("", "")
+
+    def _target_process(self) -> str:
+        try:
+            return str(self.target_context_fn()[0])
+        except Exception:
+            return ""
+
+    async def _note_message_send(self, tool_name: str, args: dict[str, Any], ctx: dict[str, Any]) -> None:
+        """Tell the safety policy when this Enter would deliver a message to a person (RULES.md: Tier 2)."""
+        from sylvan.agent.intent import enter_sends_to_person  # lazy: the agent package imports this module
+
+        if tool_name == "type_into_text":
+            label = str(args.get("text_query", ""))
+        elif tool_name in ("type_into_element", "browser_type"):
+            eid = int(args.get("element_id", -1))
+            label = self._last_dom_labels.get(eid, "") if tool_name == "browser_type" else ""
+            label = label or str((self.registry.get(eid) or {}).get("name") or "")
+        else:
+            field = await self._focused_text_field()
+            label = str((field or {}).get("name") or "")
+            ctx["_target_text"] = str((field or {}).get("value") or "")
+        ctx["_sends_to_person"] = enter_sends_to_person(label, str(ctx.get("_target_window", "")))
+
+    async def _guard_click_point(self, tool_name: str, args: dict[str, Any], x: int, y: int) -> Optional[dict[str, Any]]:
+        """Re-check a typing action at the exact point it will click to focus.
+
+        The first _guard sees only the foreground window; clicking a field can focus a terminal that
+        sits behind it. If the point lands in a shell (and the foreground check didn't already ask),
+        ask the user before typing.
+        """
+        try:
+            proc, title = await asyncio.to_thread(self.point_context_fn, int(x), int(y))
+        except Exception:
+            return None
+        if not is_shell_target(proc, title):
+            return None
+        try:
+            fg_proc, fg_title = await asyncio.to_thread(self.target_context_fn)
+        except Exception:
+            fg_proc, fg_title = "", ""
+        if is_shell_target(fg_proc, fg_title):
+            return None  # already confirmed by the foreground check
         allowed, reason = await self.safety.authorize(
             tool_name=tool_name,
-            args=args,
+            args={**args, "_target_process": proc, "_target_window": title},
             toast_callback=self.toast_callback,
         )
         if not allowed:
+            if reason.startswith(DRY_RUN_PREFIX):
+                return dry_run_result(reason)
             return {"status": "blocked", "detail": reason}
+        return None
+
+    async def _guard(self, tool_name: str, args: dict[str, Any]) -> Optional[dict[str, Any]]:
+        try:
+            ctx_args = await self._guard_context(tool_name, args)
+        except Exception:
+            ctx_args = args
+        allowed, reason = await self.safety.authorize(
+            tool_name=tool_name,
+            args=ctx_args,
+            toast_callback=self.toast_callback,
+        )
+        if not allowed:
+            if reason.startswith(DRY_RUN_PREFIX):
+                return dry_run_result(reason)
+            return {"status": "blocked", "detail": reason}
+        if ctx_args.get("_attached") and (ctx_args.get("_sends_to_person") or is_send_click(tool_name, ctx_args)):
+            self._pasted = ("", "")  # going out now
         return None
 
     async def get_screen_and_ui(self, include_screenshot: bool = False) -> dict[str, Any]:
@@ -668,6 +1299,16 @@ class WindowsActions:
                     "url": cdp_res.get("url", ""),
                     "text": cdp_res["text"],
                 }
+            if self.extension_bridge.is_connected():
+                ext_res = await self.extension_bridge.get_page_text(max_chars=limit)
+                if ext_res.get("status") == "ok" and ext_res.get("text"):
+                    return {
+                        "status": "ok",
+                        "source": "chrome_extension",
+                        "window": ext_res.get("title") or fg_title,
+                        "url": ext_res.get("url", ""),
+                        "text": ext_res["text"],
+                    }
 
         raw_img = await asyncio.to_thread(grab_raw_screen)
         cropped = await asyncio.to_thread(_crop_to_target_window, raw_img)
@@ -702,12 +1343,18 @@ class WindowsActions:
         stale_cache = bool(
             fg_title
             and self.registry.window_title
-            and fg_title != self.registry.window_title
+            and not same_window_title(fg_title, self.registry.window_title)
             and "SylvanHUD" not in fg_title
         )
+        # A menu just opened by a right-click is what the user means: "Pin" is its item, not "Downloads - pinned" elsewhere.
+        menu_item = None
+        if time.monotonic() - _last_right_click[0] < _MENU_OPEN_S:
+            menu_item = await asyncio.to_thread(find_menu_item_uia, (text_query,))
         elem = None if stale_cache else self.registry.find_by_text(text_query, prefer_content_y=content_y)
+        if menu_item is not None:
+            elem = {"type": "MenuItem", **menu_item}
         interactive_uia = {"Button", "MenuItem", "TabItem", "Hyperlink", "CheckBox", "RadioButton", "ListItem"}
-        has_interactive_content = (
+        has_interactive_content = menu_item is not None or (
             elem is not None
             and elem.get("type") in interactive_uia
             and (content_y == 0 or int(elem.get("y", 0)) > content_y)
@@ -735,12 +1382,16 @@ class WindowsActions:
                 )
             )
             if visual_enabled:
-                return await self.click_visual(target=text_query, button=button, clicks=clicks)
+                # Already safety-checked above for this label: don't ask the user a second time.
+                return await self._click_visual_unguarded(
+                    text_query, {"target": text_query, "button": args["button"], "clicks": args["clicks"]}
+                )
             return {"status": "error", "detail": f"Could not find '{text_query}' on screen."}
 
         x, y = int(elem["x"]), int(elem["y"])
         if uipi_err := await asyncio.to_thread(_uipi_block_reason, x, y):
             return {"status": "error", "elevated_window": True, "detail": uipi_err}
+        before_thumb = await self._capture_before_thumb()
         self._notify_click(x, y)
         await asyncio.to_thread(
             _human_click,
@@ -749,10 +1400,11 @@ class WindowsActions:
             args["clicks"],
             args["button"],
         )
-        return {
-            "status": "ok",
-            "detail": f"Clicked '{elem['name']}' ({elem['type']}) at ({x}, {y}).",
-        }
+        changed, delta = await self._verify_visual_change(before_thumb)
+        detail = f"Clicked '{elem['name']}' ({elem['type']}) at ({x}, {y})."
+        if text_query.strip().lower() not in str(elem.get("name", "")).lower():
+            detail += f" (closest visible match for '{text_query}'—confirm it is the right item)"
+        return await self._click_outcome(detail, changed, delta)
 
     async def hover_text(self, text_query: str) -> dict[str, Any]:
         """Hover the mouse over visible text/row (to reveal hover-only buttons like Delete/Reply/React)."""
@@ -766,7 +1418,7 @@ class WindowsActions:
         stale_cache = bool(
             fg_title
             and self.registry.window_title
-            and fg_title != self.registry.window_title
+            and not same_window_title(fg_title, self.registry.window_title)
             and "SylvanHUD" not in fg_title
         )
         elem = None if stale_cache else self.registry.find_by_text(text_query, prefer_content_y=content_y)
@@ -812,7 +1464,7 @@ class WindowsActions:
         if (
             fg_title
             and self.registry.window_title
-            and fg_title != self.registry.window_title
+            and not same_window_title(fg_title, self.registry.window_title)
             and "SylvanHUD" not in fg_title
         ):
             return {
@@ -864,7 +1516,7 @@ class WindowsActions:
         stale_cache = bool(
             fg_title
             and self.registry.window_title
-            and fg_title != self.registry.window_title
+            and not same_window_title(fg_title, self.registry.window_title)
             and "SylvanHUD" not in fg_title
         )
         q_lower = text_query.strip().lower()
@@ -939,9 +1591,21 @@ class WindowsActions:
 
             if elem is None and not stale_cache:
                 elem = self.registry.find_by_text(text_query, prefer_editable=True, prefer_content_y=content_y)
+            if elem is None and is_browser and q_lower in ("search", "search box", "search bar", "google search"):
+                deep_edits = await asyncio.to_thread(find_editable_controls_uia)
+                elem = _match_editable_list(deep_edits, ("search", "query", "q"), content_y=content_y)
             if elem is None:
                 raw_img = await asyncio.to_thread(grab_raw_screen)
-                elem = await asyncio.to_thread(find_text_in_image, raw_img, text_query, content_y)
+                ocr_hit = await asyncio.to_thread(find_text_in_image, raw_img, text_query, content_y)
+                if ocr_hit is not None:
+                    is_footer_search = (
+                        is_browser
+                        and q_lower in ("search", "search box", "search bar", "google search")
+                        and getattr(raw_img, "height", 0) > 0
+                        and int(ocr_hit.get("y", 0)) > int(raw_img.height * 0.90)
+                    )
+                    if not is_footer_search:
+                        elem = ocr_hit
             if elem is None:
                 await self.get_screen_and_ui(include_screenshot=False)
                 if is_heading_query:
@@ -973,10 +1637,14 @@ class WindowsActions:
                 x = int(x1 + (x2 - x1) * 0.65)
         if uipi_err := await asyncio.to_thread(_uipi_block_reason, x, y):
             return {"status": "error", "elevated_window": True, "detail": uipi_err}
+        if blocked := await self._guard_click_point("type_into_text", args, x, y):
+            return blocked
 
         def _focus_and_enter() -> None:
             self._notify_click(x, y)
-            _human_click(x, y, pass_button_args=False)
+            if not press_enter and not email_kind and background.try_background_set_value(x, y, text, bool(clear_first)):
+                return False  # typed via UI Automation: no click, no focus change
+            _human_click(x, y, pass_button_args=False, background_ok=False)
             time.sleep(0.16 if self.config.turbo_mode else 0.22)
             if clear_first:
                 pyautogui.hotkey("ctrl", "a")
@@ -993,12 +1661,13 @@ class WindowsActions:
             if press_enter:
                 time.sleep(0.25 if email_kind in ("to", "cc", "bcc") else 0.05)
                 _press_key_reliable("enter")
+            return True
 
-        await asyncio.to_thread(_focus_and_enter)
-        return {
-            "status": "ok",
-            "detail": f"Entered {len(text)} chars into '{elem['name']}' ({elem.get('type', 'Control')}) at ({x}, {y}).",
-        }
+        has_focus = await asyncio.to_thread(_focus_and_enter)
+        return await self._typed_outcome(
+            f"Entered {len(text)} chars into '{elem['name']}' ({elem.get('type', 'Control')}) at ({x}, {y}).",
+            has_focus and not press_enter,
+        )
 
     async def click_element(
         self,
@@ -1015,7 +1684,7 @@ class WindowsActions:
         if (
             fg_title
             and self.registry.window_title
-            and fg_title != self.registry.window_title
+            and not same_window_title(fg_title, self.registry.window_title)
             and "SylvanHUD" not in fg_title
         ):
             return {
@@ -1036,6 +1705,7 @@ class WindowsActions:
         x, y = int(elem["x"]), int(elem["y"])
         if uipi_err := await asyncio.to_thread(_uipi_block_reason, x, y):
             return {"status": "error", "elevated_window": True, "detail": uipi_err}
+        before_thumb = await self._capture_before_thumb()
         self._notify_click(x, y)
         await asyncio.to_thread(
             _human_click,
@@ -1044,10 +1714,9 @@ class WindowsActions:
             args["clicks"],
             args["button"],
         )
-        return {
-            "status": "ok",
-            "detail": f"Clicked [{element_id}] {elem['type']} '{elem['name']}' at ({x}, {y}).",
-        }
+        changed, delta = await self._verify_visual_change(before_thumb)
+        detail = f"Clicked [{element_id}] {elem['type']} '{elem['name']}' at ({x}, {y})."
+        return await self._click_outcome(detail, changed, delta)
 
     async def type_into_element(
         self,
@@ -1064,7 +1733,7 @@ class WindowsActions:
         if (
             fg_title
             and self.registry.window_title
-            and fg_title != self.registry.window_title
+            and not same_window_title(fg_title, self.registry.window_title)
             and "SylvanHUD" not in fg_title
         ):
             return {
@@ -1085,10 +1754,14 @@ class WindowsActions:
         x, y = int(elem["x"]), int(elem["y"])
         if uipi_err := await asyncio.to_thread(_uipi_block_reason, x, y):
             return {"status": "error", "elevated_window": True, "detail": uipi_err}
+        if blocked := await self._guard_click_point("type_into_element", args, x, y):
+            return blocked
 
         def _focus_and_enter() -> None:
             self._notify_click(x, y)
-            _human_click(x, y, pass_button_args=False)
+            if not press_enter and background.try_background_set_value(x, y, text, False):
+                return False  # typed via UI Automation: no click, no focus change
+            _human_click(x, y, pass_button_args=False, background_ok=False)
             time.sleep(0.16)
             if len(text) > 20 or "\n" in text or not text.isascii():
                 _paste_preserving_clipboard(text)
@@ -1097,12 +1770,12 @@ class WindowsActions:
             if press_enter:
                 time.sleep(0.05)
                 _press_key_reliable("enter")
+            return True
 
-        await asyncio.to_thread(_focus_and_enter)
-        return {
-            "status": "ok",
-            "detail": f"Entered {len(text)} chars into [{element_id}] '{elem['name']}'.",
-        }
+        has_focus = await asyncio.to_thread(_focus_and_enter)
+        return await self._typed_outcome(
+            f"Entered {len(text)} chars into [{element_id}] '{elem['name']}'.", has_focus and not press_enter
+        )
 
     async def move_cursor(self, x: int, y: int) -> dict[str, Any]:
         """Move the mouse cursor to (x, y) screen coordinates."""
@@ -1119,10 +1792,22 @@ class WindowsActions:
         clicks: int = 1,
     ) -> dict[str, Any]:
         """Locate a visual UI target (icon, thumbnail, button, spatial area) via Gemini Vision and click it."""
+        if not re.search(r"[A-Za-z]{3,}", re.sub(r"\b(point|x|y|box|coords?)\b", "", str(target or ""), flags=re.I)):
+            return {
+                "status": "error",
+                "detail": (
+                    "click_visual needs a DESCRIPTION of what to click (e.g. 'second mountain photo in the results "
+                    "grid', 'Download button at top right'), not coordinates. Describe what you see."
+                ),
+            }
         args = {"target": target, "button": _normalize_mouse_button(button), "clicks": int(clicks)}
         if blocked := await self._guard("click_visual", args):
             return blocked
+        return await self._click_visual_unguarded(target, args)
 
+    async def _click_visual_unguarded(self, target: str, args: dict[str, Any]) -> dict[str, Any]:
+        """click_visual after its safety check (also used by click_text's fallback, which already checked)."""
+        button = args["button"]
         fg_title = await asyncio.to_thread(_get_target_window_title)
         if is_sensitive_window(fg_title, self.config.privacy_blocklist):
             return {
@@ -1136,13 +1821,14 @@ class WindowsActions:
         keys = getattr(self.config, "api_keys", ()) or ()
         primary_key = keys[0] if keys else self.config.api_key
         active_client = self.genai_client
-        if active_client is None and self.config.proxy_url:
+        if active_client is None and (self.config.proxy_url or self.config.has_auth()):
             active_client = self.config.build_genai_client()
+        finder = getattr(self.config, "grounding_model_id", "") or self.config.reasoning_model_id
         res = await locate_visual_target(
             image=raw_img,
             target=target,
             api_key=primary_key,
-            model_id=self.config.reasoning_model_id,
+            model_id=finder,
             client=active_client,
             screen_rect=screen_rect,
         )
@@ -1154,7 +1840,7 @@ class WindowsActions:
                         image=raw_img,
                         target=target,
                         api_key=backup_key,
-                        model_id=self.config.reasoning_model_id,
+                        model_id=finder,
                         client=None,
                         screen_rect=screen_rect,
                     )
@@ -1167,6 +1853,7 @@ class WindowsActions:
         label = str(res.get("label") or target)
         if uipi_err := await asyncio.to_thread(_uipi_block_reason, x, y):
             return {"status": "error", "elevated_window": True, "detail": uipi_err}
+        before_thumb = await self._capture_before_thumb()
         self._notify_click(x, y)
         await asyncio.to_thread(
             _human_click,
@@ -1175,12 +1862,9 @@ class WindowsActions:
             args["clicks"],
             args["button"],
         )
-        return {
-            "status": "ok",
-            "x": x,
-            "y": y,
-            "detail": f"Clicked '{label}' (visual) at ({x}, {y}).",
-        }
+        changed, delta = await self._verify_visual_change(before_thumb)
+        detail = f"Clicked '{label}' (visual) at ({x}, {y})."
+        return await self._click_outcome(detail, changed, delta, extra={"x": x, "y": y})
 
     async def click_normalized(
         self,
@@ -1264,7 +1948,124 @@ class WindowsActions:
         if blocked := await self._guard("type_text", args):
             return blocked
 
+        def _enter_text(replace_all: bool, select_line: bool = False) -> None:
+            if select_line:
+                # Single-line field: End, Shift+Home selects exactly its text (Ctrl+A is ignored by some fields).
+                _select_current_line()
+            elif replace_all:
+                pyautogui.hotkey("ctrl", "a")
+                time.sleep(0.05)
+                _press_key_reliable("backspace")
+                time.sleep(0.05)
+            if len(text) > 20 or "\n" in text or not text.isascii():
+                _paste_preserving_clipboard(text)
+            else:
+                pyautogui.write(text, interval=0.015)
+
         def _do_type() -> None:
+            fg = get_active_window_title()
+            if "sylvanhud" in fg.lower() or "sylvantoast" in fg.lower():
+                from sylvan.windows.uia import _find_target_hwnd_excluding_self
+
+                hwnd = _find_target_hwnd_excluding_self()
+                if hwnd:
+                    ctypes.windll.user32.SetForegroundWindow(hwnd)
+                    time.sleep(0.12)
+            _enter_text(clear_first)
+
+        before = None if clear_first else await self._focused_text_field()
+        await asyncio.to_thread(_do_type)
+        detail = f"Entered {len(text)} characters."
+        out: dict[str, Any] = {"status": "ok"}
+        # Check the field BEFORE Enter: Enter often commits and moves focus away (titles, search boxes).
+        after = await self._focused_text_field() if before is not None or clear_first else None
+        if (
+            before is not None and after is not None
+            and before.get("readable") and after.get("readable")
+            and not before.get("multiline") and not after.get("multiline")
+        ):
+            old_val, new_val = str(before.get("value") or ""), str(after.get("value") or "")
+            if _typed_into_middle(old_val, new_val, text):
+                idx = new_val.find(text.strip())
+                head, tail = new_val[:idx], new_val[idx + len(text.strip()):]
+                if head[-1:].isalnum() and tail[:1].isalnum():
+                    # Split a word in half: never what anyone wants. Replace the field's text with what was meant.
+                    await asyncio.to_thread(_enter_text, False, True)
+                    fixed = await self._focused_text_field()
+                    new_val = str((fixed or {}).get("value") or "")
+                    if fixed is not None and new_val.strip() == text.strip():
+                        detail += (
+                            f" The cursor was inside the existing text \"{_quote_field_text(old_val)}\", so the typing "
+                            f"split a word; Sylvan replaced the field's text instead. Field now reads \"{_quote_field_text(new_val)}\"."
+                        )
+                        out["auto_replaced"] = True
+                    else:
+                        detail += (
+                            f" WARNING: the cursor was inside the existing text \"{_quote_field_text(old_val)}\" and the "
+                            f"typing split a word; fixing it did not work. Field now reads \"{_quote_field_text(new_val)}\". "
+                            "Select the field's whole text yourself, then type again."
+                        )
+                else:
+                    detail += (
+                        f" WARNING: the text went into the MIDDLE of the existing text. Field now reads "
+                        f"\"{_quote_field_text(new_val)}\". If you meant to replace it, call type_text(..., clear_first=true)."
+                    )
+            elif _readback_is_blank(old_val, new_val, text):
+                detail += _UNREADABLE_NOTE
+            else:
+                detail += f" Field now reads \"{_quote_field_text(new_val)}\"."
+            if not _readback_is_blank(old_val, new_val, text):
+                out["field_value"] = new_val[:300]
+        elif after is not None and after.get("readable") and not after.get("multiline"):
+            new_val = str(after.get("value") or "")
+            if clear_first and text.strip() and text.strip() in new_val and new_val.strip() != text.strip():
+                # Ctrl+A didn't select everything, so old text survived the clear: select the line and retype.
+                await asyncio.to_thread(_enter_text, False, True)
+                fixed = await self._focused_text_field()
+                if fixed is not None:
+                    new_val = str(fixed.get("value") or "")
+                if new_val.strip() != text.strip():
+                    detail += " WARNING: clearing the field did not remove all of its old text."
+            if _readback_is_blank("", new_val, text):
+                detail += _UNREADABLE_NOTE
+            else:
+                out["field_value"] = new_val[:300]
+                detail += f" Field now reads \"{_quote_field_text(new_val)}\"."
+        if press_enter:
+            await asyncio.to_thread(_press_enter_after_typing)
+        out["detail"] = detail
+        return out
+
+    async def write_text(
+        self,
+        content: str,
+        field: str = "",
+        formatted: bool = True,
+        clear_first: bool = False,
+    ) -> dict[str, Any]:
+        """Write a whole block (doc, email body, note, list) in ONE paste at the cursor or into `field`.
+
+        Markdown (# headings, **bold**, *italic*, - bullets, 1. numbered, [text](url)) becomes real formatting in rich
+        editors (Google Docs, Word, Gmail, Outlook, Notion); plain-text apps get clean text without the markdown marks.
+        """
+
+        args = {"content": content, "field": field, "formatted": bool(formatted), "clear_first": bool(clear_first)}
+        if blocked := await self._guard("write_text", args):
+            return blocked
+        if not str(content or "").strip():
+            return {"status": "error", "detail": "Nothing to write: content is empty."}
+        if field.strip():
+            clicked = await self.click_text(text_query=field)
+            if clicked.get("status") != "ok":
+                return {
+                    "status": "error",
+                    "detail": f"Couldn't find the field '{field}' to write into: {clicked.get('detail', '')}. "
+                    "Click the spot first (click_text/click_visual), then call write_text without field.",
+                }
+            await asyncio.sleep(0.15)
+        rich = bool(formatted) and rich_clipboard.looks_like_markdown(content)
+
+        def _do_write() -> bool:
             fg = get_active_window_title()
             if "sylvanhud" in fg.lower() or "sylvantoast" in fg.lower():
                 from sylvan.windows.uia import _find_target_hwnd_excluding_self
@@ -1278,16 +2079,20 @@ class WindowsActions:
                 time.sleep(0.05)
                 _press_key_reliable("backspace")
                 time.sleep(0.05)
-            if len(text) > 20 or "\n" in text or not text.isascii():
-                _paste_preserving_clipboard(text)
-            else:
-                pyautogui.write(text, interval=0.015)
-            if press_enter:
-                time.sleep(0.05)
-                _press_key_reliable("enter")
+            try:
+                _plain, used_html = rich_clipboard.paste_rich(content, rich=rich)
+                return used_html
+            except Exception:
+                _paste_preserving_clipboard(rich_clipboard.markdown_to_plain(content) if rich else content)
+                return False
 
-        await asyncio.to_thread(_do_type)
-        return {"status": "ok", "detail": f"Entered {len(text)} characters."}
+        used_html = await asyncio.to_thread(_do_write)
+        lines = len([ln for ln in str(content).splitlines() if ln.strip()])
+        how = "with formatting (rich editors keep headings/bold/lists)" if used_html else "as plain text"
+        return {
+            "status": "ok",
+            "detail": f"Pasted {len(content)} chars / {lines} lines in one go {how}. Check the screenshot that it landed in the right place.",
+        }
 
     async def press_hotkey(self, keys: list[str]) -> dict[str, Any]:
         """Press a keyboard shortcut such as ['ctrl', 'c'] or ['alt', 'f4']."""
@@ -1306,6 +2111,10 @@ class WindowsActions:
                     time.sleep(0.1)
             pyautogui.hotkey(*args["keys"])
 
+        if args["keys"] == ["ctrl", "v"]:
+            attached = rich_clipboard.describe_attachments(await asyncio.to_thread(rich_clipboard.save_attachments))
+            if attached:
+                self._pasted = (await asyncio.to_thread(self._target_process), attached)
         await asyncio.to_thread(_do_hotkey)
         return {"status": "ok", "detail": f"Pressed hotkey {'+'.join(args['keys'])}."}
 
@@ -1314,7 +2123,7 @@ class WindowsActions:
         args = {"clicks": int(clicks)}
         if blocked := await self._guard("scroll", args):
             return blocked
-        await asyncio.to_thread(pyautogui.scroll, args["clicks"])
+        await asyncio.to_thread(_scroll_target_window, args["clicks"])
         self.registry.clear()
         return {"status": "ok", "detail": f"Scrolled {args['clicks']} clicks."}
 
@@ -1465,6 +2274,21 @@ class WindowsActions:
         def _launch() -> dict[str, Any]:
             cleaned = target.strip()
             low = cleaned.lower()
+            if low in ("sylvan chrome", "chrome debug", "debug chrome"):
+                chrome_paths = [
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                ]
+                exe = next((p for p in chrome_paths if Path(p).exists()), "chrome.exe")
+                profile_dir = PROJECT_ROOT / "data" / "chrome_profile"
+                profile_dir.mkdir(parents=True, exist_ok=True)
+                subprocess.Popen([
+                    exe,
+                    "--remote-debugging-port=9222",
+                    f"--user-data-dir={profile_dir}",
+                ])
+                time.sleep(1.5)
+                return {"status": "ok", "detail": "Launched dedicated Sylvan Chrome with CDP on port 9222."}
             if low in ("chrome", "google chrome"):
                 existing = _bring_window_to_front("Google Chrome")
                 if existing:
@@ -1474,9 +2298,13 @@ class WindowsActions:
                     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
                 ]
                 exe = next((p for p in chrome_paths if Path(p).exists()), "chrome.exe")
-                subprocess.Popen([exe, "--remote-debugging-port=9222"])
+                # No --remote-debugging-port on the user's real profile: Chrome 136+ ignores it there, and
+                # where it works it exposes every logged-in session on an unauthenticated local port.
+                # DOM control on the normal profile goes through the Sylvan extension bridge instead;
+                # CDP is only used with the isolated "sylvan chrome" profile above.
+                subprocess.Popen([exe])
                 time.sleep(1.5)
-                return {"status": "ok", "detail": "Launched Chrome with CDP remote debugging on port 9222."}
+                return {"status": "ok", "detail": "Launched Chrome."}
 
             is_web_url = low.startswith(("http://", "https://"))
             is_settings_uri = low.startswith("ms-settings:")
@@ -1580,9 +2408,10 @@ class WindowsActions:
             return {"status": "ok", "detail": f"Closed {proc_name}."}
         return {"status": "error", "detail": res.stderr.strip() or res.stdout.strip()}
 
-    async def list_directory(self, path: str) -> dict[str, Any]:
-        """List files and folders inside a directory."""
-        args = {"path": path}
+    async def list_directory(self, path: str, newest_first: bool = False) -> dict[str, Any]:
+        """List files and folders inside a directory (newest_first=True to find what just arrived, e.g. downloads)."""
+        path = fix_guessed_home_path(path)
+        args = {"path": path, "newest_first": bool(newest_first)}
         if blocked := await self._guard("list_directory", args):
             return blocked
 
@@ -1592,10 +2421,29 @@ class WindowsActions:
                 return {"status": "error", "detail": f"Path not found: {target}"}
             if not target.is_dir():
                 return {"status": "error", "detail": f"Not a directory: {target}"}
-            items = [
-                {"name": p.name, "is_dir": p.is_dir()}
-                for p in sorted(target.iterdir())[:100]
-            ]
+            entries = list(target.iterdir())
+
+            def _mtime(p: Path) -> float:
+                try:
+                    return p.stat().st_mtime
+                except OSError:
+                    return 0.0
+
+            entries.sort(key=_mtime, reverse=True) if newest_first else entries.sort()
+            now = time.time()
+            items = []
+            for p in entries[:100]:
+                item: dict[str, Any] = {"name": p.name, "is_dir": p.is_dir()}
+                try:
+                    st = p.stat()
+                    item["modified_ago_s"] = int(now - st.st_mtime)
+                    if not item["is_dir"]:
+                        item["size_kb"] = round(st.st_size / 1024, 1)
+                except OSError:
+                    pass
+                if p.suffix.lower() in (".crdownload", ".part", ".tmp"):
+                    item["still_downloading"] = True
+                items.append(item)
             return {"status": "ok", "path": str(target), "items": items}
 
         return await asyncio.to_thread(_list)
@@ -1716,8 +2564,10 @@ class WindowsActions:
         except Exception as exc:
             return {"status": "error", "detail": str(exc)}
 
-    async def read_file(self, path: str) -> dict[str, Any]:
-        """Read a UTF-8 text file (up to 6,000 chars) so Sylvan can summarize or inspect it."""
+    READ_FILE_CHARS = 24000
+
+    async def read_file(self, path: str, offset: int = 0) -> dict[str, Any]:
+        """Read a UTF-8 text file; long files come in parts (continue with ``offset=next_offset``)."""
         if blocked := await self._guard("read_file", {"path": path}):
             return blocked
 
@@ -1726,23 +2576,87 @@ class WindowsActions:
             if not target.exists() or not target.is_file():
                 return {"status": "error", "detail": f"File not found: {target}"}
             text = target.read_text(encoding="utf-8", errors="replace")
-            return {"status": "ok", "path": str(target), "content": text[:6000], "truncated": len(text) > 6000}
+            self.work.note_read(target)
+            start = max(0, int(offset or 0))
+            end = start + self.READ_FILE_CHARS
+            out = {"status": "ok", "path": str(target), "content": text[start:end], "truncated": len(text) > end}
+            if out["truncated"]:
+                out["next_offset"] = end
+                out["detail"] = f"Showing characters {start}-{end} of {len(text)}. Read the rest before rewriting this file."
+            return out
 
         try:
             return await asyncio.to_thread(_read)
         except Exception as exc:
             return {"status": "error", "detail": str(exc)}
 
-    async def write_file(self, path: str, content: str) -> dict[str, Any]:
-        """Create a new text file (Tier 1) or overwrite an existing file (Tier 2 Allow/Block Toast)."""
-        if blocked := await self._guard("write_file", {"path": path}):
+    # A held-back text can be saved under another name without the model writing it all again.
+    SAME_CONTENT = "SAME_CONTENT"
+    HELD_WRITE_S = 300.0
+
+    def _held_or(self, content: str) -> tuple[Optional[str], bool]:
+        """(text to save, was it held back before). SAME_CONTENT stands for the text just held back; None: it is gone."""
+        if str(content).strip() != self.SAME_CONTENT:
+            return content, False
+        held, self._held_write = self._held_write, None
+        return (held[1] if held and time.monotonic() - held[0] < self.HELD_WRITE_S else None), True
+
+    def _hold_back(self, target: Path, content: str, separate_file: bool) -> Optional[dict[str, Any]]:
+        """Ask first when it is unclear whether this is a new version of an earlier file or something else."""
+        if target.exists():
+            made_for = self.work.made_for_something_earlier(target)
+            if not made_for:
+                return None
+            self._held_write = (time.monotonic(), content)
+            return {
+                "status": "error",
+                "existing_path": str(target),
+                "detail": (
+                    f"NOT saved yet: '{target}' already exists; you made it for: \"{made_for}\". If this is an improved version of "
+                    f"that same thing, repeat this call with content='{self.SAME_CONTENT}'. If it is something else, use another "
+                    f"file name with content='{self.SAME_CONTENT}', so the earlier file is kept."
+                ),
+            }
+        if separate_file:
+            return None
+        earlier = self.work.earlier_version_of(target)
+        if earlier is None:
+            return None
+        self._held_write = (time.monotonic(), content)
+        return {
+            "status": "error",
+            "existing_path": str(earlier),
+            "detail": (
+                f"NOT saved yet: you already made '{earlier}', and '{target.name}' looks like a new version of it. If the user "
+                f"wants that file changed or improved, call this again with the path '{earlier}' and content='{self.SAME_CONTENT}'. "
+                f"Only if they asked for a separate file, repeat this call with separate_file=true and content='{self.SAME_CONTENT}'."
+            ),
+        }
+
+    _NOTHING_HELD = {"status": "error", "detail": "There is no held-back text to save any more. Send the full content."}
+
+    async def write_file(self, path: str, content: str, separate_file: bool = False) -> dict[str, Any]:
+        """Create a text file, or update one Sylvan made. Any other existing file asks first (Allow/Block toast)."""
+        path = fix_guessed_home_path(path)
+        target = Path(path).expanduser()
+        text, decided = self._held_or(content)
+        if text is None:
+            return dict(self._NOTHING_HELD)
+        mine = await asyncio.to_thread(self.work.state, target) == "mine"
+        if blocked := await self._guard("write_file", {"path": path, "own_unchanged_file": mine}):
             return blocked
+        if not decided and (mine or not target.exists()) and (held := self._hold_back(target, text, bool(separate_file))):
+            return held
 
         def _write() -> dict[str, Any]:
-            target = Path(path).expanduser()
+            existed = target.exists()
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-            return {"status": "ok", "detail": f"Wrote {len(content)} chars to {target}."}
+            if existed:
+                self.work.keep_version(target)
+            target.write_text(text, encoding="utf-8")
+            self.work.note_file(target)
+            return {"status": "ok", "path": str(target), "updated": existed,
+                    "detail": f"{'Updated' if existed else 'Wrote'} {target} ({len(text)} chars)."}
 
         try:
             return await asyncio.to_thread(_write)
@@ -1750,7 +2664,7 @@ class WindowsActions:
             return {"status": "error", "detail": str(exc)}
 
     async def move_or_rename_path(self, source: str, destination: str) -> dict[str, Any]:
-        """Move or rename a file or folder (Tier 2 Allow/Block Toast)."""
+        """Move or rename a file or folder (asks first when safety._move_risk finds a reason)."""
         if blocked := await self._guard("move_or_rename_path", {"source": source, "destination": destination}):
             return blocked
 
@@ -1768,6 +2682,91 @@ class WindowsActions:
         except Exception as exc:
             return {"status": "error", "detail": str(exc)}
 
+    async def make_folder(self, path: str) -> dict[str, Any]:
+        """Create a folder (and any missing parent folders). Does nothing if it already exists."""
+        path = fix_guessed_home_path(path)
+        if blocked := await self._guard("make_folder", {"path": path}):
+            return blocked
+        try:
+            target = Path(path).expanduser()
+            existed = target.is_dir()
+            await asyncio.to_thread(lambda: target.mkdir(parents=True, exist_ok=True))
+        except Exception as exc:
+            return {"status": "error", "detail": f"Couldn't create folder {path}: {exc}"}
+        return {
+            "status": "ok",
+            "path": str(target),
+            "detail": f"Folder {'already existed' if existed else 'created'}: {target}",
+        }
+
+    async def download_file(self, url: str, destination: str) -> dict[str, Any]:
+        """Download a file from a direct URL to `destination` (a full file path, or a folder to keep the original name).
+
+        If the destination has no extension, one is added from the server's content type (e.g. .jpg).
+        """
+        import mimetypes
+        import urllib.parse
+        import urllib.request
+
+        destination = fix_guessed_home_path(destination)
+        args = {"url": url, "destination": destination}
+        if blocked := await self._guard("download_file", args):
+            return blocked
+        clean_url = str(url or "").strip()
+        if not re.match(r"^https?://", clean_url, re.IGNORECASE):
+            return {"status": "error", "detail": "download_file needs a direct http(s) URL."}
+
+        def _download() -> dict[str, Any]:
+            req = urllib.request.Request(
+                clean_url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36"},
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                ctype = str(resp.headers.get("Content-Type", "")).split(";")[0].strip().lower()
+                dest = Path(destination).expanduser()
+                if dest.is_dir() or str(destination).endswith(("\\", "/")):
+                    name = Path(urllib.parse.urlparse(resp.geturl()).path).name or "download"
+                    dest = dest / name
+                if ctype == "text/html" and dest.suffix.lower() not in (".html", ".htm"):
+                    return {
+                        "status": "error",
+                        "detail": (
+                            "That URL is a web PAGE, not the file itself. Get the file's direct address: right-click the "
+                            "image/link on the page → 'Copy image address' or 'Copy link address', then read_clipboard."
+                        ),
+                    }
+                if not dest.suffix:
+                    ext = mimetypes.guess_extension(ctype) or ""
+                    dest = dest.with_name(dest.name + {".jpe": ".jpg", ".jpeg": ".jpg"}.get(ext, ext))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                limit = 500 * 1024 * 1024
+                size = 0
+                tmp = dest.with_name(dest.name + ".part")
+                with open(tmp, "wb") as fh:
+                    while True:
+                        chunk = resp.read(1024 * 256)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > limit:
+                            fh.close()
+                            tmp.unlink(missing_ok=True)
+                            return {"status": "error", "detail": "File is larger than 500 MB; not downloaded."}
+                        fh.write(chunk)
+                tmp.replace(dest)
+            return {
+                "status": "ok",
+                "path": str(dest),
+                "content_type": ctype,
+                "size_kb": round(size / 1024, 1),
+                "detail": f"Downloaded {round(size / 1024)} KB ({ctype or 'unknown type'}) to {dest}",
+            }
+
+        try:
+            return await asyncio.to_thread(_download)
+        except Exception as exc:
+            return {"status": "error", "detail": f"Download failed: {exc}"}
+
     async def read_clipboard(self) -> dict[str, Any]:
         """Read current text from the Windows clipboard."""
         if blocked := await self._guard("read_clipboard", {}):
@@ -1781,6 +2780,63 @@ class WindowsActions:
             return blocked
         await asyncio.to_thread(pyperclip.copy, text)
         return {"status": "ok", "detail": f"Copied {len(text)} chars to clipboard."}
+
+    async def take_screenshot(self, area: str = "window", filename: str = "") -> dict[str, Any]:
+        """Save a PNG of the current page/window (or the whole screen) and copy it so Ctrl+V pastes it anywhere."""
+        whole = str(area or "").strip().lower() in ("screen", "full", "desktop", "fullscreen")
+        args = {"area": "screen" if whole else "window", "filename": str(filename or "")}
+        if blocked := await self._guard("take_screenshot", args):
+            return blocked
+        title = await asyncio.to_thread(_get_target_window_title)
+        if is_sensitive_window(title, self.config.privacy_blocklist):
+            return {"status": "error", "detail": "Not taken: a privacy-blocked window is open."}
+
+        def _work() -> Optional[tuple[Path, tuple[int, int]]]:
+            rect = None
+            if not whole:
+                hwnd = _find_target_hwnd_excluding_self()
+                rect = window_picture_rect(hwnd, title) if hwnd else None
+                if rect is None and hwnd and is_browser_title(title):
+                    time.sleep(0.4)  # Chrome's first accessibility read after a start can come back empty
+                    rect = window_picture_rect(hwnd, title)
+                if rect is None and is_browser_title(title):
+                    return None
+            image = grab_rect(rect) if rect else grab_raw_screen()
+            stem = re.sub(r"[^\w\- ]+", "", Path(args["filename"]).stem).strip()[:60]
+            folder = self.screenshot_dir
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{stem or 'Screenshot'} {datetime.now():%Y-%m-%d %H%M%S}.png"
+            image.save(path)
+            bmp = io.BytesIO()
+            image.save(bmp, "BMP")
+            rich_clipboard.set_clipboard_file(str(path), bmp.getvalue()[14:])  # a DIB is a BMP without its file header
+            return path, image.size
+
+        taken = await asyncio.to_thread(_work)
+        if taken is None:
+            return {"status": "error", "detail": (
+                "Couldn't tell the page apart from the browser's tabs and address bar, so no picture was taken. Wait for the "
+                "page to finish loading and try again. Don't use area='screen' instead: it would show the user's open tabs."
+            )}
+        path, (w, h) = taken
+        return {
+            "status": "ok",
+            "path": str(path),
+            "window": title,
+            "detail": f"Saved a {w}x{h} picture of '{title[:80]}' to {path} and copied it: Ctrl+V pastes it into a chat or document.",
+        }
+
+    screenshot_dir = Path.home() / "Pictures" / "Sylvan"
+
+    async def copy_file(self, path: str) -> dict[str, Any]:
+        """Copy a file (like Explorer's Copy) so Ctrl+V attaches it."""
+        if blocked := await self._guard("copy_file", {"path": path}):
+            return blocked
+        target = Path(os.path.expandvars(str(path))).expanduser()
+        if not target.is_file():
+            return {"status": "error", "detail": f"No file at {target}. Use list_directory to find its exact name."}
+        await asyncio.to_thread(rich_clipboard.set_clipboard_file, str(target.resolve()))
+        return {"status": "ok", "path": str(target), "detail": f"Copied {target.name}: Ctrl+V attaches it in a chat or email."}
 
     async def media_control(
         self,
@@ -1849,8 +2905,24 @@ class WindowsActions:
                 user32.keybd_event(vk, 0, 2, 0)  # KEYEVENTF_KEYUP
                 time.sleep(0.03)
 
+        before_thumb = await self._capture_before_thumb() if act in ("play_pause", "play", "pause") else None
         await asyncio.to_thread(_press)
-        return {"status": "ok", "detail": f"Executed media control '{act}' (x{repeat})."}
+        fg_win = await asyncio.to_thread(_get_target_window_title)
+        changed, delta = await self._verify_visual_change(before_thumb, delay=0.25)
+        detail = f"Executed media control '{act}' (x{repeat})."
+        if act in ("play_pause", "play", "pause") and any(
+            b in fg_win.lower() for b in ("chrome", "edge", "firefox", "brave")
+        ):
+            detail += " If browser video did not toggle, use press_hotkey(['k']) or press_hotkey(['space'])."
+        if changed is False:
+            detail += " Note: screen barely changed; try press_hotkey(['k']) or press_hotkey(['space'])."
+        res: dict[str, Any] = {"status": "ok", "detail": detail}
+        if fg_win:
+            res["window"] = fg_win
+        if changed is not None:
+            res["screen_changed"] = changed
+            res["visual_delta"] = delta
+        return res
 
     async def diagnose_windows_issue(self, topic: str) -> dict[str, Any]:
         """Run read-only Windows diagnostics for bluetooth, network, audio, or general system issues."""
@@ -1924,6 +2996,10 @@ class WindowsActions:
         res = await self.chrome.list_tabs()
         if res.get("status") == "ok":
             return res
+        if self.extension_bridge.is_connected():
+            ext_res = await self.extension_bridge.list_tabs()
+            if ext_res.get("status") == "ok":
+                return ext_res
 
         focused = await asyncio.to_thread(_bring_window_to_front, "Google Chrome")
         if not focused:
@@ -1949,8 +3025,15 @@ class WindowsActions:
             return blocked
         res = await self.chrome.switch_tab(query)
         if res.get("status") == "ok":
-            self.registry.clear()
+            if not res.get("already_active"):
+                self.registry.clear()
             return res
+        if self.extension_bridge.is_connected():
+            ext_res = await self.extension_bridge.switch_tab(query)
+            if ext_res.get("status") == "ok":
+                if not ext_res.get("already_active"):
+                    self.registry.clear()
+                return ext_res
 
         await asyncio.to_thread(_bring_window_to_front, "Google Chrome")
         await asyncio.sleep(0.2)
@@ -1965,6 +3048,7 @@ class WindowsActions:
                 )
             ]
         target_ctrl = None
+        needle = query.strip().lower()
         if query.strip().isdigit():
             idx = int(query.strip()) - 1
             if 0 <= idx < len(tab_items):
@@ -1976,13 +3060,43 @@ class WindowsActions:
                     target_ctrl = ctrl
                     break
         if target_ctrl is not None:
+            active_win = await asyncio.to_thread(_get_target_window_title)
+            tab_title = str(target_ctrl.get("title", "")).strip()
+            win_base = active_win.removesuffix(" - Google Chrome").strip().lower()
+            is_already_active = bool(target_ctrl.get("selected")) or (
+                bool(win_base) and bool(tab_title) and (
+                    tab_title.lower().startswith(win_base) or win_base.startswith(tab_title.lower())
+                )
+            )
+            if is_already_active:
+                return {
+                    "status": "ok",
+                    "already_active": True,
+                    "window": active_win,
+                    "detail": f"Already on Chrome tab '{tab_title}'.",
+                }
             x, y = int(target_ctrl["x"]), int(target_ctrl["y"])
             self._notify_click(x, y)
             await asyncio.to_thread(_human_click, x, y, 1, "left", False)
             await asyncio.sleep(0.25)
             self.registry.clear()
             return {"status": "ok", "detail": f"Switched to Chrome tab '{target_ctrl['title']}' at ({x}, {y})."}
-        return res
+        if not tab_items:
+            return res
+        # Titles often don't name the site ("THE 10 BEST Restaurants in Murree" is Tripadvisor): check the open page's URL.
+        url = await asyncio.to_thread(get_chrome_address_bar_url)
+        if needle and needle in url.lower():
+            return {"status": "ok", "already_active": True, "detail": f"Already on that page: {url}"}
+        titles = [str(t.get("title", ""))[:70] for t in tab_items]
+        return {
+            "status": "error",
+            "tabs": titles,
+            "detail": (
+                f"No open tab has '{query}' in its title. Open tabs: "
+                + "; ".join(f"{i}. {t}" for i, t in enumerate(titles, 1))
+                + ". Switch by number or by words from one of these titles, or open the page with browser_navigate."
+            ),
+        }
 
     async def browser_pin_tab(self, query: str = "", pinned: bool = True) -> dict[str, Any]:
         """Pin or unpin a Chrome tab (active tab if query is empty, or by index/title substring)."""
@@ -2073,8 +3187,21 @@ class WindowsActions:
         mx, my = int(menu_hit["x"]), int(menu_hit["y"])
         self._notify_click(mx, my)
         await asyncio.to_thread(_human_click, mx, my, 1, "left", True)
-        await asyncio.sleep(0.15)
         self.registry.clear()
+        # Look again: a click that missed must not be reported as done.
+        now: list[dict[str, Any]] = []
+        for _ in range(5):
+            await asyncio.sleep(0.0 if os.getenv("PYTEST_CURRENT_TEST") else 0.2)
+            now = await asyncio.to_thread(get_chrome_tabs_uia, 50)
+            pinned_now = sum(1 for t in now if t.get("pinned")) - sum(1 for t in tabs if t.get("pinned"))
+            if now and pinned_now == (1 if want_pin else -1):
+                break
+        else:
+            if not now:
+                return {"status": "error", "detail": f"Chose '{menu_hit['name']}' for '{target_tab['title']}', but Chrome's tabs "
+                                                     "could not be read to confirm it. Look at the screen."}
+            return {"status": "error", "detail": f"Chose '{menu_hit['name']}' but '{target_tab['title']}' is still "
+                                                 f"{'not pinned' if want_pin else 'pinned'}. Call browser_pin_tab once more."}
         return {
             "status": "ok",
             "pinned": want_pin,
@@ -2141,8 +3268,12 @@ class WindowsActions:
         new_tab: bool = False,
         pin: bool = False,
         reuse_existing: bool = True,
+        same_tab: bool = False,
     ) -> dict[str, Any]:
-        """Navigate Chrome to a URL, reusing an already-open tab for the same site by default."""
+        """Open a URL in Chrome: in a tab that already shows it, else a new tab.
+
+        The page the user has in front is never replaced, unless it is a blank tab or they asked for it (``same_tab``).
+        """
         if blocked := await self._guard(
             "browser_navigate",
             {"url": url, "new_tab": new_tab, "pin": bool(pin), "reuse_existing": bool(reuse_existing)},
@@ -2153,8 +3284,11 @@ class WindowsActions:
             if pin and nav_res.get("status") == "ok":
                 pin_res = await self.browser_pin_tab(query="", pinned=True)
                 nav_res["pinned"] = pin_res.get("status") == "ok"
-                if pin_res.get("detail"):
-                    nav_res["detail"] = f"{nav_res.get('detail', '')} ({pin_res['detail']})".strip()
+                note = str(pin_res.get("detail") or "")
+                if not nav_res["pinned"]:
+                    note = f"The page is open but NOT pinned: {note}"
+                if note:
+                    nav_res["detail"] = f"{nav_res.get('detail', '')} ({note})".strip()
             return nav_res
 
         def _extract_site_match_terms(raw_url: str) -> list[str]:
@@ -2188,10 +3322,20 @@ class WindowsActions:
             target_url = f"https://{target_url}"
         is_internal_scheme = target_url.lower().startswith(("chrome://", "edge://", "about:", "file://"))
 
-        if reuse_existing and not is_internal_scheme:
-            from urllib.parse import urlparse
+        from urllib.parse import unquote, urlparse
 
+        if not is_internal_scheme:
+            self.work.note_use(re.sub(r"^www\.", "", (urlparse(target_url).hostname or "").lower()))
+        if reuse_existing and not same_tab and not is_internal_scheme:
             parsed_path = urlparse(target_url).path.strip("/")
+            wanted = urlparse(target_url)
+            exact_page = unquote(parsed_path + (f"?{wanted.query}" if wanted.query else "")).lower()
+            section = unquote(wanted.fragment).lower()  # Gmail's "#sent": a different page at the same address
+
+            def _shows_it(address: str) -> bool:
+                address = unquote(address).lower()
+                return exact_page in address and (not section or f"#{section}" in address)
+
             terms = _extract_site_match_terms(target_url)
             # 1. Try CDP tab list first if active
             cdp_tabs = await self.chrome.list_tabs()
@@ -2199,8 +3343,8 @@ class WindowsActions:
                 for tab in cdp_tabs.get("tabs", []):
                     t_url = str(tab.get("url", "")).lower()
                     t_title = str(tab.get("title", "")).lower()
-                    if any(term in t_url or term in t_title for term in terms):
-                        if not new_tab and parsed_path and parsed_path.lower() not in t_url:
+                    if same_site(t_url, target_url) or (not t_url and tab_title_matches_site(t_title, terms)):
+                        if t_url and not _shows_it(t_url):
                             continue
                         sw = await self.chrome.switch_tab(str(tab["index"]))
                         if sw.get("status") == "ok":
@@ -2209,111 +3353,136 @@ class WindowsActions:
                             return await _maybe_pin(sw)
             else:
                 # 2. Fall back to UIA Chrome tab strip without opening a duplicate tab
-                brought = await asyncio.to_thread(_bring_window_to_front, "Google Chrome")
+                t_phase = time.monotonic()
+                try:
+                    brought = await asyncio.wait_for(
+                        asyncio.to_thread(_bring_window_to_front, "Google Chrome"), self.NAV_LOOKUP_TIMEOUT_S)
+                    tabs = (await asyncio.wait_for(asyncio.to_thread(get_chrome_tabs_uia, 50), self.NAV_LOOKUP_TIMEOUT_S)
+                            if brought else [])
+                except asyncio.TimeoutError:
+                    # A huge or busy Chrome can make the UI Automation walk crawl: skip reuse, just navigate.
+                    logging.getLogger("sylvan.live").warning("NAV_SLOW: tab lookup gave up after %.1fs", time.monotonic() - t_phase)
+                    brought, tabs = False, []
+                if time.monotonic() - t_phase > 3.0:
+                    logging.getLogger("sylvan.live").warning("NAV_SLOW: tab lookup took %.1fs (%d tabs)", time.monotonic() - t_phase, len(tabs))
                 if brought:
-                    tabs = await asyncio.to_thread(get_chrome_tabs_uia, 50)
-                    matched_tab = next(
-                        (t for t in tabs if any(term in str(t.get("title", "")).lower() for term in terms)),
-                        None,
-                    )
-                    if matched_tab is not None and not (matched_tab.get("selected") and not new_tab and bool(parsed_path)):
+                    matching = [t for t in tabs if tab_title_matches_site(str(t.get("title", "")), terms)]
+                    for matched_tab in sorted(matching, key=lambda t: not t.get("selected"))[:4]:
                         if not matched_tab.get("selected"):
                             tx, ty = int(matched_tab["x"]), int(matched_tab["y"])
                             self._notify_click(tx, ty)
                             await asyncio.to_thread(_human_click, tx, ty, 1, "left", True)
                             await asyncio.sleep(0.0 if os.getenv("PYTEST_CURRENT_TEST") else 0.2)
                         self.registry.clear()
-                        active_win = await asyncio.to_thread(_get_target_window_title)
-                        return await _maybe_pin({
-                            "status": "ok",
-                            "reused_tab": True,
-                            "window": active_win or matched_tab.get("title", ""),
-                            "detail": f"Switched to already-open Chrome tab '{matched_tab['title']}'.",
-                        })
+                        shown = await asyncio.to_thread(get_chrome_address_bar_url) if exact_page or section else ""
+                        unreadable = not shown and not (matched_tab.get("selected") and (exact_page or section))
+                        if unreadable or (shown and _shows_it(shown)):
+                            active_win = await asyncio.to_thread(_get_target_window_title)
+                            return await _maybe_pin({
+                                "status": "ok",
+                                "reused_tab": True,
+                                "window": active_win or matched_tab.get("title", ""),
+                                "detail": f"Switched to already-open Chrome tab '{matched_tab['title']}'.",
+                            })
+                    # No open tab shows that page of the site: it gets its own tab.
+
+        # Reading the address bar and picturing the page take about half a second each: do both at once.
+        (in_place, already_there), initial_title, initial_thumb = await asyncio.gather(
+            self._active_tab_is_free(target_url, bool(same_tab)),
+            asyncio.to_thread(_get_target_window_title),
+            asyncio.to_thread(_capture_viewport_thumb),
+        )
+        if already_there and reuse_existing and not is_internal_scheme:
+            self.registry.clear()
+            return await _maybe_pin({
+                "status": "ok", "reused_tab": True, "window": await asyncio.to_thread(_get_target_window_title),
+                "detail": f"'{target_url}' is already open in the current tab. To reload it, press F5.",
+            })
+        # Never load a page over one the user has open: they lose their place, and unsaved work in it.
+        new_tab = not in_place
 
         res = await self.chrome.navigate(url, new_tab=new_tab)
         if res.get("status") == "ok":
             self.registry.clear()
             return await _maybe_pin(res)
+        if self.extension_bridge.is_connected():
+            ext_res = await self.extension_bridge.navigate(url, new_tab=new_tab)
+            if ext_res.get("status") == "ok":
+                self.registry.clear()
+                return await _maybe_pin(ext_res)
 
-        initial_title = await asyncio.to_thread(_get_target_window_title)
-        initial_thumb = await asyncio.to_thread(_capture_viewport_thumb)
-
-        if new_tab and not is_internal_scheme:
-            await asyncio.to_thread(os.startfile, target_url)  # type: ignore[attr-defined]
-            ready = await self._wait_for_page_ready(
-                initial_title=initial_title,
-                initial_thumb=initial_thumb,
-                timeout=5.0,
-            )
-            self.registry.clear()
-            return await _maybe_pin({
-                "status": "ok",
-                "window": ready["window"],
-                "page_ready": ready["page_ready"],
-                "detail": f"Opened '{target_url}' in a new browser tab ({ready['window'] or 'Chrome'}).",
-            })
-
-        def _focus_chrome_verified() -> bool:
-            brought = _bring_window_to_front("Google Chrome")
-            if not brought:
-                return False
+        def _type_address() -> str:
+            """"ok", "no chrome", or "no tab" (Chrome did not open a new tab, so nothing was typed)."""
+            if not _bring_window_to_front("Google Chrome"):
+                return "no chrome"
             time.sleep(0.15)
-            return "chrome" in _get_target_window_title().lower()
-
-        if new_tab and is_internal_scheme:
-            def _nav_new_internal() -> bool:
-                if not _focus_chrome_verified():
-                    return False
+            before = _get_target_window_title()
+            if "chrome" not in before.lower():
+                return "no chrome"
+            if new_tab:
                 pyautogui.hotkey("ctrl", "t")
-                time.sleep(0.15)
-                _paste_preserving_clipboard(target_url)
-                time.sleep(0.05)
-                pyautogui.press("enter")
-                return True
-
-            if not await asyncio.to_thread(_nav_new_internal):
-                return {"status": "error", "detail": "Could not focus Google Chrome to open internal URL."}
-            ready = await self._wait_for_page_ready(
-                initial_title=initial_title,
-                initial_thumb=initial_thumb,
-                timeout=1.5,
-            )
-            self.registry.clear()
-            return await _maybe_pin({
-                "status": "ok",
-                "window": ready["window"],
-                "page_ready": ready["page_ready"],
-                "detail": f"Opened '{target_url}' in a new Chrome tab.",
-            })
-
-        def _nav_current() -> bool:
-            if not _focus_chrome_verified():
-                if not is_internal_scheme:
-                    os.startfile(target_url)  # type: ignore[attr-defined]
-                    return True
-                return False
-            pyautogui.hotkey("ctrl", "l")
-            time.sleep(0.1)
+                # Type only once the new tab is really in front: otherwise the address would replace the user's page.
+                if not _wait_for_new_tab(before):
+                    return "no tab"
+            else:
+                pyautogui.hotkey("ctrl", "l")
+                time.sleep(0.1)
             _paste_preserving_clipboard(target_url)
             time.sleep(0.05)
             pyautogui.press("enter")
-            return True
+            return "ok"
 
-        if not await asyncio.to_thread(_nav_current):
-            return {"status": "error", "detail": "Could not focus Google Chrome to open internal URL."}
+        typed = await asyncio.to_thread(_type_address)
+        if typed != "ok":
+            if is_internal_scheme:
+                why = "focus Google Chrome" if typed == "no chrome" else "open a new Chrome tab"
+                return {"status": "error", "detail": f"Could not {why} to open '{target_url}'."}
+            await asyncio.to_thread(os.startfile, target_url)  # type: ignore[attr-defined]  # default browser, new tab
         ready = await self._wait_for_page_ready(
             initial_title=initial_title,
             initial_thumb=initial_thumb,
             timeout=1.5 if is_internal_scheme else 5.0,
         )
         self.registry.clear()
+        shown = ready["window"] or "Chrome"
         return await _maybe_pin({
             "status": "ok",
             "window": ready["window"],
             "page_ready": ready["page_ready"],
-            "detail": f"Navigated current Chrome tab to '{target_url}' ({ready['window'] or 'Chrome'}).",
+            "detail": (f"Opened '{target_url}' in a new Chrome tab ({shown}). The user's other tabs are untouched."
+                       if new_tab or typed != "ok" else f"Loaded '{target_url}' in the current Chrome tab ({shown})."),
         })
+
+    async def _active_tab_is_free(self, target_url: str, same_tab: bool) -> tuple[bool, bool]:
+        """(may load in the active tab, that exact page is already there). Unsure means no: a new tab costs nothing."""
+        title = url = ""
+        for source in (self.chrome, self.extension_bridge if self.extension_bridge.is_connected() else None):
+            if source is None:
+                continue
+            res = await source.get_url()
+            if res.get("status") == "ok":
+                title, url = str(res.get("title") or ""), str(res.get("url") or "")
+                break
+        else:
+            try:
+                title = str(await asyncio.wait_for(
+                    asyncio.to_thread(_bring_window_to_front, "Google Chrome"), self.NAV_LOOKUP_TIMEOUT_S) or "")
+                if title and not is_blank_tab(title, ""):
+                    url = await asyncio.wait_for(asyncio.to_thread(get_chrome_address_bar_url), self.NAV_LOOKUP_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                pass
+        already = bool(url) and same_address(url, target_url)
+        return (same_tab or already or is_blank_tab(title, url)), already
+
+    def _remember_dom_labels(self, res: dict[str, Any]) -> None:
+        """Cache element_id -> visible label so browser_click can be safety-checked by what it clicks."""
+        labels: dict[int, str] = {}
+        for el in res.get("elements", []) or []:
+            try:
+                labels[int(el.get("id"))] = str(el.get("text") or el.get("aria") or el.get("placeholder") or "")
+            except (TypeError, ValueError):
+                continue
+        self._last_dom_labels = labels
 
     async def browser_get_dom_elements(self) -> dict[str, Any]:
         """Return visible, clickable DOM elements on the active Chrome page (UIA/OCR fallback if CDP is off)."""
@@ -2321,7 +3490,13 @@ class WindowsActions:
             return blocked
         res = await self.chrome.get_dom_elements()
         if res.get("status") == "ok":
+            self._remember_dom_labels(res)
             return res
+        if self.extension_bridge.is_connected():
+            ext_res = await self.extension_bridge.get_dom_elements()
+            if ext_res.get("status") == "ok":
+                self._remember_dom_labels(ext_res)
+                return ext_res
 
         fg_title = await asyncio.to_thread(_get_target_window_title)
         if "chrome" not in fg_title.lower():
@@ -2341,6 +3516,10 @@ class WindowsActions:
         res = await self.chrome.click_dom(int(element_id))
         if res.get("status") == "ok":
             return res
+        if self.extension_bridge.is_connected():
+            ext_res = await self.extension_bridge.click_dom(int(element_id))
+            if ext_res.get("status") == "ok":
+                return ext_res
         if "CDP is not active" in str(res.get("detail", "")):
             return await self.click_element(int(element_id))
         return res
@@ -2358,6 +3537,10 @@ class WindowsActions:
         res = await self.chrome.type_dom(int(element_id), text, press_enter=bool(press_enter))
         if res.get("status") == "ok":
             return res
+        if self.extension_bridge.is_connected():
+            ext_res = await self.extension_bridge.type_dom(int(element_id), text, press_enter=bool(press_enter))
+            if ext_res.get("status") == "ok":
+                return ext_res
         if "CDP is not active" in str(res.get("detail", "")):
             return await self.type_into_element(int(element_id), text, press_enter=bool(press_enter))
         return res
@@ -2370,6 +3553,11 @@ class WindowsActions:
         if res.get("status") == "ok":
             self.registry.clear()
             return res
+        if self.extension_bridge.is_connected():
+            ext_res = await self.extension_bridge.scroll(direction)
+            if ext_res.get("status") == "ok":
+                self.registry.clear()
+                return ext_res
 
         magnitude = max(120, min(2400, abs(int(clicks)) * 120)) if clicks else 600
         delta = -magnitude if direction.strip().lower() == "down" else magnitude
@@ -2383,6 +3571,398 @@ class WindowsActions:
         await asyncio.to_thread(_scroll_chrome)
         self.registry.clear()
         return {"status": "ok", "detail": f"Scrolled {direction} in Chrome (native fallback)."}
+
+    async def web_search(self, query: str, max_results: int = 5) -> dict[str, Any]:
+        """Search the web using Gemini Google Search Grounding and return summary + verified URLs."""
+        clean_query = query.strip()
+        limit = max(1, min(10, int(max_results)))
+        if blocked := await self._guard("web_search", {"query": clean_query, "max_results": limit}):
+            return blocked
+        if not clean_query:
+            return {"status": "error", "detail": "Search query cannot be empty."}
+        if self.genai_client is None and not self.config.has_auth():
+            return await self._free_web_search(clean_query, limit, "no Gemini credentials")
+        if time.monotonic() < WindowsActions._gemini_search_paused_until:
+            return await self._free_web_search(clean_query, limit, "Google Search quota used up (paused)")
+
+        try:
+            from google.genai import types
+
+            client = self.genai_client or self.config.build_genai_client()
+            model_name = getattr(self.config, "agent_model_id", "") or self.config.reasoning_model_id
+            prompt = (
+                f"Search the web and provide concrete, up-to-date facts, prices, ratings, and direct links for:\n"
+                f"{clean_query}\n\n"
+                "Include specific product/item names, exact numbers/prices, ratings if available, and concise bullet points."
+            )
+            search_cfg = types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])
+            try:
+                resp = await asyncio.wait_for(
+                    client.aio.models.generate_content(model=model_name, contents=prompt, config=search_cfg),
+                    timeout=self.WEB_SEARCH_TIMEOUT_S,
+                )
+            except Exception as first_exc:
+                # Quota exhausted on the first key: try the other configured keys before giving up.
+                if not _search_unavailable(first_exc):
+                    raise
+                resp = None
+                last_exc: Exception = first_exc
+                for backup_key in (getattr(self.config, "api_keys", ()) or ())[1:]:
+                    try:
+                        backup = self.config.build_genai_client(api_key_override=backup_key)
+                        resp = await asyncio.wait_for(
+                            backup.aio.models.generate_content(model=model_name, contents=prompt, config=search_cfg),
+                            timeout=self.WEB_SEARCH_TIMEOUT_S,
+                        )
+                        break
+                    except Exception as exc:  # noqa: BLE001 - try the next key
+                        last_exc = exc
+                if resp is None:
+                    raise last_exc
+            summary = (getattr(resp, "text", None) or "").strip()
+            sources: list[dict[str, str]] = []
+            seen_urls: set[str] = set()
+            candidates = getattr(resp, "candidates", None) or []
+            if candidates:
+                gm = getattr(candidates[0], "grounding_metadata", None)
+                chunks = getattr(gm, "grounding_chunks", None) or []
+                for chunk in chunks:
+                    web = getattr(chunk, "web", None)
+                    if web is None:
+                        continue
+                    uri = str(getattr(web, "uri", "") or "").strip()
+                    title = str(getattr(web, "title", "") or "").strip()
+                    if uri and uri not in seen_urls:
+                        seen_urls.add(uri)
+                        sources.append({"title": title or uri, "url": uri})
+                        if len(sources) >= limit:
+                            break
+            return {
+                "status": "ok",
+                "query": clean_query,
+                "summary": summary[:3500],
+                "sources": sources,
+                "detail": f"Found {len(sources)} web source(s) for '{clean_query}'.",
+            }
+        except Exception as exc:
+            if _search_unavailable(exc):
+                reason = "Google Search quota used up on every API key"
+                if "403" in str(exc) or "PERMISSION_DENIED" in str(exc).upper():
+                    reason = "Google Search is not available on these API keys (403 permission denied or quota used up)"
+                # Don't spend 2-3 s per search re-learning that the quota is gone.
+                WindowsActions._gemini_search_paused_until = time.monotonic() + self.SEARCH_QUOTA_PAUSE_S
+            elif isinstance(exc, asyncio.TimeoutError):
+                reason = f"Google Search timed out after {self.WEB_SEARCH_TIMEOUT_S:.0f}s"
+            else:
+                reason = str(exc) or type(exc).__name__
+            return await self._free_web_search(clean_query, limit, reason)
+
+    # browser_navigate's open-tab lookup (bring Chrome forward, walk the tab strip) never waits longer than this.
+    NAV_LOOKUP_TIMEOUT_S = 8.0
+    # Gemini grounded search usually answers in 3-8 s; past this, the keyless fallback is faster.
+    WEB_SEARCH_TIMEOUT_S = 25.0
+    # After a quota error, go straight to the fallback for this long.
+    SEARCH_QUOTA_PAUSE_S = 15 * 60
+    _gemini_search_paused_until = 0.0
+
+    async def _free_web_search(self, query: str, limit: int, reason: str) -> dict[str, Any]:
+        """Keyless web search (Brave/Tavily when keyed, else DuckDuckGo) when Gemini search is unavailable."""
+        from sylvan.providers.search import search_web
+
+        try:
+            rows = await search_web(query, limit)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "status": "error",
+                "detail": (
+                    f"web_search failed ({reason}; fallback search also failed: {str(exc) or type(exc).__name__}). "
+                    "Research in Chrome instead: browser_navigate to https://www.google.com/search?q=<query>, then READ "
+                    "the results with read_screen_text or a screenshot before writing any values."
+                ),
+            }
+        if not rows:
+            return {"status": "error", "detail": f"web_search found nothing for '{query}' ({reason})."}
+        summary = "\n".join(f"- {r.get('title', '')}: {r.get('snippet', '')}" for r in rows)
+        return {
+            "status": "ok",
+            "query": query,
+            "summary": summary[:3500],
+            "sources": [{"title": r.get("title", "") or r.get("url", ""), "url": r.get("url", "")} for r in rows],
+            "fallback": True,
+            "detail": (
+                f"Found {len(rows)} web source(s) for '{query}' via fallback search ({reason}). These are search "
+                "snippets, not checked facts: for exact numbers (prices, ratings, forecasts, distances) open the best "
+                "source with browser_navigate and READ the page before writing any value."
+            ),
+        }
+
+    async def browser_get_url(self) -> dict[str, Any]:
+        """Return the active Chrome tab's exact URL via CDP, UIA Address Bar, or clipboard-safe fallback."""
+        if blocked := await self._guard("browser_get_url", {}):
+            return blocked
+
+        cdp_res = await self.chrome.get_url()
+        if cdp_res.get("status") == "ok" and cdp_res.get("url"):
+            return cdp_res
+        if self.extension_bridge.is_connected():
+            ext_res = await self.extension_bridge.get_url()
+            if ext_res.get("status") == "ok" and ext_res.get("url"):
+                return ext_res
+
+        uia_url = await asyncio.to_thread(get_chrome_address_bar_url)
+        if uia_url:
+            if "://" not in uia_url and "." in uia_url.split("/")[0]:
+                uia_url = f"https://{uia_url}"
+            win_title = await asyncio.to_thread(_get_target_window_title)
+            return {"status": "ok", "url": uia_url, "title": win_title, "source": "uia"}
+
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            return {"status": "error", "detail": "Could not read Chrome URL (CDP off and UIA address bar empty)."}
+
+        def _copy_url_preserving_clipboard() -> str:
+            if not _bring_window_to_front("Google Chrome"):
+                return ""
+            time.sleep(0.1)
+            attachments = rich_clipboard.save_attachments()
+            try:
+                old_clip = pyperclip.paste()
+            except Exception:
+                old_clip = None
+            url_val = ""
+            try:
+                pyperclip.copy("")
+                pyautogui.hotkey("ctrl", "l")
+                time.sleep(0.08)
+                pyautogui.hotkey("ctrl", "c")
+                time.sleep(0.08)
+                _press_key_reliable("escape")
+                url_val = str(pyperclip.paste() or "").strip()
+            finally:
+                if attachments:
+                    rich_clipboard.restore_attachments(attachments)
+                elif old_clip is not None:
+                    try:
+                        pyperclip.copy(old_clip)
+                    except Exception:
+                        pass
+            return url_val
+
+        copied = await asyncio.to_thread(_copy_url_preserving_clipboard)
+        if copied:
+            win_title = await asyncio.to_thread(_get_target_window_title)
+            return {"status": "ok", "url": copied, "title": win_title, "source": "address_bar"}
+        return {"status": "error", "detail": "Could not read active Chrome tab URL."}
+
+    async def browser_extract_links(self, max_links: int = 25) -> dict[str, Any]:
+        """Extract visible http/https links from the active Chrome tab via CDP."""
+        limit = max(1, min(100, int(max_links)))
+        if blocked := await self._guard("browser_extract_links", {"max_links": limit}):
+            return blocked
+        res = await self.chrome.extract_links(max_links=limit)
+        if res.get("status") == "ok":
+            return res
+        if self.extension_bridge.is_connected():
+            ext_res = await self.extension_bridge.extract_links(max_links=limit)
+            if ext_res.get("status") == "ok":
+                return ext_res
+        return {
+            "status": "error",
+            "cdp_active": False,
+            "detail": (
+                "Chrome CDP is not active; use web_search(query) to get verified URLs "
+                "or browser_get_url() for the active tab URL."
+            ),
+        }
+
+    async def fill_spreadsheet(
+        self,
+        headers: Optional[list[str]] = None,
+        rows: Optional[list[list[str]]] = None,
+        title: str = "",
+        open_new_sheet: bool = False,
+    ) -> dict[str, Any]:
+        """Populate Google Sheets atomically from A1 using tab-delimited clipboard paste."""
+        clean_headers = [str(c) for c in (headers or [])]
+        clean_rows = [[str(c) for c in r] for r in (rows or [])]
+        if blocked := await self._guard(
+            "fill_spreadsheet",
+            {"title": title, "row_count": len(clean_rows), "open_new_sheet": bool(open_new_sheet)},
+        ):
+            return blocked
+
+        all_rows: list[list[str]] = []
+        if clean_headers:
+            all_rows.append(clean_headers)
+        all_rows.extend(clean_rows)
+        if not all_rows:
+            return {"status": "error", "detail": "No headers or rows provided for fill_spreadsheet."}
+
+        def _sanitize_cell(val: Any) -> str:
+            return str(val).replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+
+        tsv_lines = ["\t".join(_sanitize_cell(cell) for cell in row) for row in all_rows]
+        tsv_text = "\n".join(tsv_lines)
+
+        if open_new_sheet:
+            nav = await self.browser_navigate(url="https://sheets.new", new_tab=True, reuse_existing=False)
+            if nav.get("status") != "ok":
+                return nav
+            if not os.getenv("PYTEST_CURRENT_TEST"):
+                await self.wait_seconds(1.8)
+
+        def _paste_sheet() -> None:
+            _bring_window_to_front("Google Sheets")
+            time.sleep(0.1)
+            _press_key_reliable("escape")
+            time.sleep(0.08)
+            pyautogui.hotkey("ctrl", "home")
+            time.sleep(0.15)
+            _paste_preserving_clipboard(tsv_text)
+
+        await asyncio.to_thread(_paste_sheet)
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            await asyncio.sleep(0.4)
+        # Rename after the paste: by then the Sheets page has loaded (renaming right after sheets.new used to
+        # type into the Chrome tab strip and silently do nothing).
+        renamed: Optional[bool] = None
+        if title.strip():
+            try:
+                renamed = await asyncio.to_thread(_rename_google_sheet_blocking, title.strip())
+            except Exception:
+                renamed = False
+        url_res = await self.browser_get_url()
+        sheet_url = str(url_res.get("url") or "") if url_res.get("status") == "ok" else ""
+        detail = f"Pasted {len(all_rows)} rows into Google Sheets." + (f" URL: {sheet_url}" if sheet_url else "")
+        if renamed:
+            detail += f" Renamed the sheet to '{title.strip()}'."
+        elif renamed is False:
+            detail += (
+                f" WARNING: could not confirm the rename to '{title.strip()}'. Check the title at the top-left; if it "
+                "still says 'Untitled spreadsheet', click it, select all, type the title and press Enter."
+            )
+        out: dict[str, Any] = {"status": "ok", "rows_written": len(all_rows), "url": sheet_url, "detail": detail}
+        if renamed is not None:
+            out["renamed"] = renamed
+        return out
+
+    async def compose_gmail(self, to: str, subject: str, body: str) -> dict[str, Any]:
+        """Open a pre-filled Gmail Compose tab with To, Subject, and Body."""
+        clean_to = to.strip()
+        clean_subj = subject.strip()
+        if blocked := await self._guard("compose_gmail", {"to": clean_to, "subject": clean_subj}):
+            return blocked
+        if not clean_to:
+            return {"status": "error", "detail": "Recipient email 'to' cannot be empty."}
+
+        params = urlencode({
+            "view": "cm",
+            "fs": "1",
+            "to": clean_to,
+            "su": clean_subj,
+            "body": body,
+        })
+        gmail_url = f"https://mail.google.com/mail/?{params}"
+        nav = await self.browser_navigate(url=gmail_url, new_tab=True, reuse_existing=False)
+        if nav.get("status") != "ok":
+            return nav
+        return {
+            "status": "ok",
+            "to": clean_to,
+            "subject": clean_subj,
+            "window": nav.get("window", ""),
+            "detail": (
+                f"Opened pre-filled Gmail compose draft to '{clean_to}' with subject '{clean_subj}'. "
+                "Verify the draft on screen and click Send when ready."
+            ),
+        }
+
+    async def write_in_notepad(self, content: str, filename: str = "", separate_file: bool = False) -> dict[str, Any]:
+        """Save text to a Desktop file and open it in Notepad. A file Sylvan made is updated; the user's never is."""
+        text, decided = self._held_or(content)
+        if text is None:
+            return dict(self._NOTHING_HELD)
+        content = text
+        if blocked := await self._guard("write_in_notepad", {"filename": filename, "length": len(content)}):
+            return blocked
+
+        raw_name = Path(filename.strip()).name if filename.strip() else "sylvan_note.txt"
+        safe_name = re.sub(r'[<>:"/\\|?*]+', "_", raw_name).strip(" .") or "sylvan_note"
+        # Keep real text/code extensions (site.html must not become site.html.txt); anything else -> .txt.
+        if Path(safe_name).suffix.lower() not in _NOTEPAD_KEEP_EXTENSIONS:
+            safe_name = f"{safe_name}.txt"
+
+        desktop_dir = Path.home() / "Desktop"
+        base_dir = desktop_dir if desktop_dir.exists() else Path.home()
+        target_path = base_dir / safe_name
+        named = Path(filename.strip()).expanduser() if filename.strip() else target_path
+        if named.is_absolute() and named.exists() and self.work.state(named) != "other":
+            target_path = named  # a file Sylvan made in another folder
+        state = await asyncio.to_thread(self.work.state, target_path) if target_path.exists() else "new"
+        note = ""
+        if not decided and filename.strip() and (state == "new" or (state == "mine" and not separate_file)):
+            if held := self._hold_back(target_path, content, bool(separate_file)):
+                return held
+        elif state == "edited":
+            note = f" '{target_path.name}' was changed by someone else since you wrote it, so it was left alone."
+        updating = state == "mine" and not separate_file and bool(filename.strip())
+        if target_path.exists() and not updating:
+            base_dir = target_path.parent
+            stem = target_path.stem
+            suffix = target_path.suffix
+            counter = 2
+            while target_path.exists():
+                target_path = base_dir / f"{stem}_{counter}{suffix}"
+                counter += 1
+
+        def _save_and_open() -> None:
+            if updating:
+                self.work.keep_version(target_path)
+            target_path.write_text(content, encoding="utf-8")
+            self.work.note_file(target_path)
+            subprocess.Popen(["notepad.exe", str(target_path)])
+
+        await asyncio.to_thread(_save_and_open)
+        done = f"Updated '{target_path}' in place" if updating else f"Saved content to '{target_path}'"
+        return {
+            "status": "ok",
+            "path": str(target_path),
+            "updated": updating,
+            "detail": f"{done} and opened it in Notepad.{note}",
+        }
+
+    async def google_contacts_search(self, query: str, max_results: int = 5) -> dict[str, Any]:
+        """Search Google Contacts via People API when configured."""
+        if blocked := await self._guard("google_contacts_search", {"query": query, "max_results": int(max_results)}):
+            return blocked
+        return await self.google_workspace.search_contacts(query=query, max_results=int(max_results))
+
+    async def google_sheets_create_and_share(
+        self,
+        title: str,
+        headers: Optional[list[str]] = None,
+        rows: Optional[list[list[str]]] = None,
+        share_emails: Optional[list[str]] = None,
+        anyone_can_edit: bool = False,
+    ) -> dict[str, Any]:
+        """Create, populate, and share a Google Sheet via Google Workspace APIs when configured."""
+        if blocked := await self._guard(
+            "google_sheets_create_and_share",
+            {"title": title, "share_emails": share_emails or [], "anyone_can_edit": bool(anyone_can_edit)},
+        ):
+            return blocked
+        return await self.google_workspace.create_and_share_sheet(
+            title=title,
+            headers=headers or [],
+            rows=rows or [],
+            share_emails=share_emails,
+            anyone_can_edit=bool(anyone_can_edit),
+        )
+
+    async def google_gmail_send(self, to: str, subject: str, body: str) -> dict[str, Any]:
+        """Send an email via Gmail API (Tier 2 Allow/Block toast gated)."""
+        if blocked := await self._guard("google_gmail_send", {"to": to, "subject": subject}):
+            return blocked
+        return await self.google_workspace.send_gmail(to=to, subject=subject, body=body)
 
     async def get_current_datetime(self) -> dict[str, Any]:
         """Return the exact current local date, day of week, time, and timezone."""
@@ -2403,6 +3983,137 @@ class WindowsActions:
             "iso": now.isoformat(timespec="seconds"),
             "detail": f"{now.strftime('%A, %Y-%m-%d')} {t12} ({now.strftime('%H:%M')} {tz})".strip(),
         }
+
+    async def learn_how_to(self, app: str, action: str, previous_attempt_failed: bool = False) -> dict[str, Any]:
+        """Find out HOW to do something in an app instead of guessing.
+
+        Order: a skill Sylvan already verified -> the model's own knowledge (works even when Google Search
+        grounding is out of quota) -> grounded web search as an extra. The steps are reference DATA, not orders:
+        every action still goes through the normal safety checks.
+        """
+        app, action = str(app or "").strip(), str(action or "").strip()
+        if not action:
+            return {"status": "error", "detail": "learn_how_to needs the action, e.g. action='rename the spreadsheet'."}
+        if previous_attempt_failed:
+            self.skills.mark_failed(app, action)
+        else:
+            known = self.skills.find(app, action)
+            if known:
+                return {
+                    "status": "ok",
+                    "source": "learned_skill",
+                    "steps": known["steps"],
+                    "verify": known.get("verify", ""),
+                    "detail": "You did this successfully before:\n" + self.skills.format_skill(known),
+                }
+        if self.genai_client is None and not self.config.has_auth():
+            return {"status": "error", "detail": "No Gemini access for learn_how_to; explore the app's menus instead."}
+
+        from google.genai import types
+
+        prompt = (
+            f"App: {app or 'Windows'}\nTask: {action}\n\n"
+            "Give the exact, current way to do this on a Windows PC (desktop app or Chrome web app as named). "
+            "Prefer reliable keyboard routes (menu/command search like Alt+/ in Google Docs/Sheets, Ctrl+Shift+P in "
+            "editors, the Settings search box) and exact visible button/menu labels. Keep it to the fewest steps. "
+            'Reply ONLY as JSON: {"steps": ["..."], "verify": "what on screen proves it worked", '
+            '"confidence": "high|medium|low", "if_not_found": "how to discover it in the app if the UI differs"}'
+        )
+        # Fast model first: "how do I rename X" is common knowledge, and the slow thinking model used to eat the
+        # whole 30 s budget (once per key) and return nothing.
+        models: list[str] = []
+        for mid in (
+            getattr(self.config, "agent_model_id", ""),
+            getattr(self.config, "agent_escalation_model_id", ""),
+            self.config.reasoning_model_id,
+        ):
+            if mid and mid not in models:
+                models.append(mid)
+        keys = list(getattr(self.config, "api_keys", ()) or ())
+        primary = self.genai_client or self.config.build_genai_client()
+        backups: list[Any] = []
+        if not self.config.proxy_url:
+            backups = [self.config.build_genai_client(api_key_override=k) for k in keys[1:]]
+
+        deadline = time.monotonic() + 30.0  # keep the voice session responsive
+
+        async def _ask(tools: Optional[list[Any]]) -> Optional[dict[str, Any]]:
+            last: Optional[Exception] = None
+            for model in models:
+                # A timeout or a bad answer is about the model, not the key: only a quota error moves to a backup key.
+                pool = [primary, *backups]
+                while pool:
+                    cl = pool.pop(0)
+                    remaining = deadline - time.monotonic()
+                    if remaining < 3:
+                        break
+                    try:
+                        cfg = types.GenerateContentConfig(temperature=0.2, tools=tools) if tools else types.GenerateContentConfig(
+                            temperature=0.2, response_mime_type="application/json"
+                        )
+                        resp = await asyncio.wait_for(
+                            cl.aio.models.generate_content(model=model, contents=prompt, config=cfg), min(12.0, remaining)
+                        )
+                        raw = (getattr(resp, "text", None) or "").strip()
+                        m = re.search(r"\{.*\}", raw, re.DOTALL)
+                        data = json.loads(m.group(0) if m else raw)
+                        if isinstance(data, dict) and data.get("steps"):
+                            return data
+                        break
+                    except Exception as exc:  # noqa: BLE001 - try a backup key / the next model
+                        last = exc
+                        if not any(t in str(exc).upper() for t in ("429", "RESOURCE_EXHAUSTED", "QUOTA")):
+                            break
+            if last is not None:
+                self._logger_warning(f"LEARN_HOW_TO source failed: {type(last).__name__}: {str(last)[:160]}")
+            return None
+
+        data = await _ask(None)
+        source = "model_knowledge"
+        if data is None:
+            data = await _ask([types.Tool(google_search=types.GoogleSearch())])
+            source = "web_search"
+        if data is None:
+            return {
+                "status": "error",
+                "detail": (
+                    "Could not look this up right now. Discover it in the app instead: try its command/menu search "
+                    "(Alt+/ in Google apps, Ctrl+Shift+P in editors), right-click menus, the ⋮/☰ menu, or the Settings search."
+                ),
+            }
+        steps = [str(s) for s in data.get("steps", []) if str(s).strip()][:12]
+        verify = str(data.get("verify", "")).strip()
+        conf = str(data.get("confidence", "medium")).strip()
+        fallback = str(data.get("if_not_found", "")).strip()
+        text = "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
+        return {
+            "status": "ok",
+            "source": source,
+            "confidence": conf,
+            "steps": steps,
+            "verify": verify,
+            "detail": (
+                f"Suggested method ({source}, confidence {conf}; reference only—check each step on screen):\n{text}"
+                + (f"\nCheck it worked: {verify}" if verify else "")
+                + (f"\nIf the UI differs: {fallback}" if fallback else "")
+                + "\nWhen it works and the check passes, call save_skill so you remember it."
+            ),
+        }
+
+    def _logger_warning(self, msg: str) -> None:
+        import logging
+
+        logging.getLogger("sylvan.live").warning(msg)
+
+    async def save_skill(self, app: str, action: str, steps: list[str], verify: str = "") -> dict[str, Any]:
+        """Remember a method that just worked (and was checked on screen) for next time."""
+        if blocked := await self._guard("save_skill", {"app": app, "action": action}):
+            return blocked
+        try:
+            entry = await asyncio.to_thread(self.skills.save, app, action, list(steps or []), verify)
+        except ValueError as exc:
+            return {"status": "error", "detail": str(exc)}
+        return {"status": "ok", "detail": f"Saved skill '{entry['app']}: {entry['action']}' ({len(entry['steps'])} steps)."}
 
     async def get_user_profile(self, query: str = "") -> dict[str, Any]:
         """Return the user's saved personal profile (or filtered matches when query is provided)."""
@@ -2465,11 +4176,18 @@ class WindowsActions:
                 text=True,
                 timeout=30,
             )
+            out_text = (res.stdout or "").strip()
+            err_text = (res.stderr or "").strip()
+            if res.returncode == 0:
+                detail = out_text[-500:] if out_text else "Ran with no output."
+            else:
+                detail = f"Exit code {res.returncode}: {(err_text or out_text)[-500:]}"
             return {
                 "status": "ok" if res.returncode == 0 else "error",
                 "returncode": res.returncode,
                 "stdout": res.stdout[-3000:],
                 "stderr": res.stderr[-1500:],
+                "detail": detail,
             }
 
         try:

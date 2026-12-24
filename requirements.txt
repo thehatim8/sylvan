@@ -1,4 +1,6 @@
 google-genai>=1.0.0
+httpx>=0.27.0
+cryptography>=42.0
 PySide6>=6.7.0
 qasync>=0.27.0
 sounddevice>=0.4.6
@@ -8,6 +10,9 @@ Pillow>=10.0.0
 uiautomation>=2.0.20
 pyautogui>=0.9.54
 pynput>=1.7.7
+pyperclip>=1.8.0
+comtypes>=1.2.0
+websockets>=12.0
 python-dotenv>=1.0.1
 winocr>=0.0.15
 playwright>=1.45.0

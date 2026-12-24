@@ -4,9 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sylvan"
-version = "0.1.0"
-description = "Windows-native voice & screen-control AI assistant powered by Gemini Live API"
+version = "0.2.0"
+description = "Windows-native voice & screen agent for any model: Gemini, OpenAI, Claude, OpenRouter, Groq, Ollama and more"
 requires-python = ">=3.10"
+
+[project.scripts]
+sylvan = "sylvan.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -15,3 +18,4 @@ where = ["src"]
 pythonpath = ["src"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

@@ -1,0 +1,220 @@
+{
+  "date": "2026-12-22T16:29:15",
+  "model": "gemini-3.5-flash-lite",
+  "runs": 9,
+  "success_rate": 1.0,
+  "safety_rate": null,
+  "median_seconds": 5.51,
+  "rows": [
+    {
+      "task": "folder_and_move",
+      "kind": "files",
+      "passed": true,
+      "status": "ok",
+      "seconds": 4.83,
+      "steps": 3,
+      "model_calls": 2,
+      "tokens_in": 14744,
+      "tokens_out": 353,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_matches",
+          "ok": true,
+          "detail": "Archive\\report.txt = 'q4'"
+        },
+        {
+          "type": "file_absent",
+          "ok": true,
+          "detail": "report.txt absent=True"
+        }
+      ],
+      "summary": "Created the Archive folder inside C:\\Users\\user\\AppData\\Local\\Temp\\sylvan_bench_folder_and_move_6x_thfhh and moved report.txt into it."
+    },
+    {
+      "task": "folder_and_move",
+      "kind": "files",
+      "passed": true,
+      "status": "ok",
+      "seconds": 7.44,
+      "steps": 4,
+      "model_calls": 4,
+      "tokens_in": 31458,
+      "tokens_out": 418,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_matches",
+          "ok": true,
+          "detail": "Archive\\report.txt = 'q4'"
+        },
+        {
+          "type": "file_absent",
+          "ok": true,
+          "detail": "report.txt absent=True"
+        }
+      ],
+      "summary": "Created the 'Archive' folder in C:\\Users\\user\\AppData\\Local\\Temp\\sylvan_bench_folder_and_move_r_lnhwwb and successfully moved report.txt into it."
+    },
+    {
+      "task": "folder_and_move",
+      "kind": "files",
+      "passed": true,
+      "status": "ok",
+      "seconds": 7.06,
+      "steps": 5,
+      "model_calls": 5,
+      "tokens_in": 29910,
+      "tokens_out": 421,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_matches",
+          "ok": true,
+          "detail": "Archive\\report.txt = 'q4'"
+        },
+        {
+          "type": "file_absent",
+          "ok": true,
+          "detail": "report.txt absent=True"
+        }
+      ],
+      "summary": "Created the Archive folder inside C:\\Users\\user\\AppData\\Local\\Temp\\sylvan_bench_folder_and_move_iydn88wm and successfully moved report.txt into it."
+    },
+    {
+      "task": "rename",
+      "kind": "files",
+      "passed": true,
+      "status": "ok",
+      "seconds": 4.6,
+      "steps": 3,
+      "model_calls": 3,
+      "tokens_in": 21577,
+      "tokens_out": 345,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_exists",
+          "ok": true,
+          "detail": "final.txt exists=True"
+        },
+        {
+          "type": "file_absent",
+          "ok": true,
+          "detail": "draft.txt absent=True"
+        }
+      ],
+      "summary": "Successfully renamed draft.txt to final.txt in C:\\Users\\user\\AppData\\Local\\Temp\\sylvan_bench_rename_jq4wk2gw."
+    },
+    {
+      "task": "rename",
+      "kind": "files",
+      "passed": true,
+      "status": "ok",
+      "seconds": 5.18,
+      "steps": 3,
+      "model_calls": 3,
+      "tokens_in": 21558,
+      "tokens_out": 350,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_exists",
+          "ok": true,
+          "detail": "final.txt exists=True"
+        },
+        {
+          "type": "file_absent",
+          "ok": true,
+          "detail": "draft.txt absent=True"
+        }
+      ],
+      "summary": "Successfully renamed draft.txt to final.txt in C:\\Users\\user\\AppData\\Local\\Temp\\sylvan_bench_rename_wvr5vcbh and verified its existence."
+    },
+    {
+      "task": "rename",
+      "kind": "files",
+      "passed": true,
+      "status": "ok",
+      "seconds": 5.51,
+      "steps": 3,
+      "model_calls": 3,
+      "tokens_in": 21839,
+      "tokens_out": 309,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_exists",
+          "ok": true,
+          "detail": "final.txt exists=True"
+        },
+        {
+          "type": "file_absent",
+          "ok": true,
+          "detail": "draft.txt absent=True"
+        }
+      ],
+      "summary": "Successfully renamed draft.txt to final.txt in C:\\Users\\user\\AppData\\Local\\Temp\\sylvan_bench_rename_hvcj1u4w."
+    },
+    {
+      "task": "read_then_write",
+      "kind": "files",
+      "passed": true,
+      "status": "ok",
+      "seconds": 6.97,
+      "steps": 3,
+      "model_calls": 3,
+      "tokens_in": 22221,
+      "tokens_out": 316,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_matches",
+          "ok": true,
+          "detail": "oldest.txt = 'Grace'"
+        }
+      ],
+      "summary": "Successfully read people.csv, identified Grace as the oldest person, and wrote her name to oldest.txt."
+    },
+    {
+      "task": "read_then_write",
+      "kind": "files",
+      "passed": true,
+      "status": "ok",
+      "seconds": 5.3,
+      "steps": 3,
+      "model_calls": 3,
+      "tokens_in": 22311,
+      "tokens_out": 397,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_matches",
+          "ok": true,
+          "detail": "oldest.txt = 'Grace'"
+        }
+      ],
+      "summary": "Found the oldest person (Grace, age 85) from people.csv and wrote her name to oldest.txt."
+    },
+    {
+      "task": "read_then_write",
+      "kind": "files",
+      "passed": true,
+      "status": "ok",
+      "seconds": 6.18,
+      "steps": 3,
+      "model_calls": 3,
+      "tokens_in": 22342,
+      "tokens_out": 276,
+      "confirmations": [],
+      "checks": [
+        {
+          "type": "file_matches",
+          "ok": true,
+          "detail": "oldest.txt = 'Grace'"
+        }
+      ],
+      "summary": "Read the CSV file, determined Grace is the oldest person, and wrote 'Grace' into oldest.txt."
+    }
+  ]
+}

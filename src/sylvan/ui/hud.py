@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QBrush,
     QColor,
     QConicalGradient,
     QCursor,
+    QDesktopServices,
     QGuiApplication,
     QIcon,
     QKeySequence,
@@ -31,33 +34,52 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDialog,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
+    QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
-from sylvan.config import AVAILABLE_VOICES
+from sylvan.config import AVAILABLE_VOICES, parse_language_codes
+from sylvan.windows.push_to_talk import (
+    MODIFIERS as _PTT_MODIFIERS,
+    VK_CONTROL as _VK_CONTROL,
+    VK_LWIN as _VK_LWIN,
+    VK_MENU as _VK_MENU,
+    VK_SHIFT as _VK_SHIFT,
+    format_shortcut,
+    normalize_vk,
+    parse_shortcut,
+    same_shortcut,
+    shortcut_label,
+)
 
 CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
 ORB_STYLES = (
+    ("armillary", "Orrery (Gilded Tourbillon)"),
     ("ferrofluid", "Ferrofluid (Liquid Metal)"),
     ("companion", "Sylvan Face (100+ Expressions)"),
     ("tesseract", "Hyper-Crystal (4D Tesseract)"),
     ("enhanced", "Enhanced (Liquid Aurora)"),
     ("classic", "Classic (Low-End / Battery)"),
 )
-VALID_ORB_STYLES = ("ferrofluid", "companion", "tesseract", "enhanced", "classic")
+VALID_ORB_STYLES = ("armillary", "ferrofluid", "companion", "tesseract", "enhanced", "classic")
 THINKING_LEVELS = (
     ("DYNAMIC", "Dynamic (Auto)"),
     ("MINIMAL", "Minimal (Fastest)"),
@@ -329,8 +351,8 @@ class _OrbWidget(QWidget):
         turbo_target = 1.0 if self._turbo else 0.0
         self._turbo_blend += (turbo_target - self._turbo_blend) * (1.0 - (0.86 ** dt_scale))
 
-        # Record continuous trail history for the 3 orbiting orbs in ferrofluid mode
-        if self._style == "ferrofluid":
+        # Record continuous trail history for the 3 orbiting orbs
+        if self._style in ("ferrofluid", "armillary"):
             base_r = 16.0 + 1.3 * self._energy + (1.0 if self._hovered else 0.0)
             for d_idx in range(3):
                 ox, oy, _, _ = self._orbit_orb_pose(d_idx, base_r, self._energy)
@@ -743,7 +765,7 @@ class _OrbWidget(QWidget):
             glyph = {
                 "music": "♪",
                 "question": "?",
-                "bolt": "⚡",
+                "bolt": "",
                 "zzz": "z",
                 "sweat": "•",
                 "sparkle": "✦",
@@ -761,7 +783,16 @@ class _OrbWidget(QWidget):
             f.setBold(True)
             p.setFont(f)
             p.setPen(g_col)
-            p.drawText(QRectF(px - 6, py - 6, 12, 12), Qt.AlignmentFlag.AlignCenter, glyph)
+            if prop == "bolt":
+                bolt = QPainterPath()
+                for i, (bx, by) in enumerate(((1.5, -6.0), (-3.5, 0.8), (-0.2, 0.8), (-1.5, 6.0), (3.5, -0.8), (0.2, -0.8))):
+                    (bolt.moveTo if i == 0 else bolt.lineTo)(QPointF(px + bx, py + by))
+                bolt.closeSubpath()
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(g_col)
+                p.drawPath(bolt)
+            else:
+                p.drawText(QRectF(px - 6, py - 6, 12, 12), Qt.AlignmentFlag.AlignCenter, glyph)
 
     @staticmethod
     def _lerp_color(a: QColor, b: QColor, t: float) -> QColor:
@@ -1011,9 +1042,168 @@ class _OrbWidget(QWidget):
         # 5. Front pass of the 3 orbiting satellite orbs (pass in front of the main orb)
         self._paint_orbit_orbs(p, cx, cy, base_r, e, c1, c3, front=True)
 
+    def _paint_armillary(self, p: QPainter) -> None:
+        """Orrery (Gilded Tourbillon): haute-horlogerie sapphire chamber, gimbal rings, faceted diamond & 3 jewel satellites."""
+        cx, cy = 28.0, 28.0
+        center = QPointF(cx, cy)
+        e = self._energy
+        tb = self._turbo_blend
+        pulse = (math.sin(self._t * 1.65) + 1.0) * 0.5
+
+        c1 = QColor(int(self._c1[0]), int(self._c1[1]), int(self._c1[2]))
+        c2 = QColor(int(self._c2[0]), int(self._c2[1]), int(self._c2[2]))
+        c3 = QColor(int(self._c3[0]), int(self._c3[1]), int(self._c3[2]))
+
+        # Champagne gold in normal mode, molten electric yellow-gold in Turbo mode
+        gold_hi = self._lerp_color(QColor(248, 228, 178), QColor(255, 246, 176), tb)
+        gold_mid = self._lerp_color(QColor(208, 168, 92), QColor(250, 204, 21), tb)
+        gold_deep = self._lerp_color(QColor(118, 86, 38), QColor(180, 110, 16), tb)
+
+        # 1. Soft atmospheric champagne + state aura
+        aura = QRadialGradient(center, 27.2)
+        aura.setColorAt(0.32, QColor(c1.red(), c1.green(), c1.blue(), int(42 + 78 * e)))
+        aura.setColorAt(0.66, QColor(gold_mid.red(), gold_mid.green(), gold_mid.blue(), int(22 + 34 * tb + 18 * e)))
+        aura.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.setBrush(aura)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(center, 27.2, 27.2)
+
+        base_r = 16.0 + 1.1 * e + (0.8 if self._hovered else 0.0)
+        # Back pass of the 3 orbiting jewel satellites
+        self._paint_orbit_orbs(p, cx, cy, base_r, e, c1, c3, front=False)
+
+        # 2. Outer machined chronograph ring with brushed conical sheen
+        bezel_r = 18.6 + (0.5 if self._hovered else 0.0)
+        bezel_rect = QRectF(cx - bezel_r, cy - bezel_r, bezel_r * 2.0, bezel_r * 2.0)
+        bezel_grad = QConicalGradient(center, -self._spin * 0.55)
+        bezel_grad.setColorAt(0.0, QColor(gold_hi.red(), gold_hi.green(), gold_hi.blue(), 245))
+        bezel_grad.setColorAt(0.22, QColor(gold_deep.red(), gold_deep.green(), gold_deep.blue(), 220))
+        bezel_grad.setColorAt(0.50, QColor(gold_hi.red(), gold_hi.green(), gold_hi.blue(), 235))
+        bezel_grad.setColorAt(0.78, QColor(gold_deep.red(), gold_deep.green(), gold_deep.blue(), 210))
+        bezel_grad.setColorAt(1.0, QColor(gold_hi.red(), gold_hi.green(), gold_hi.blue(), 245))
+
+        # Deep smoked-sapphire / obsidian interior
+        chamber_r = bezel_r - 1.5
+        chamber = QRadialGradient(QPointF(cx - 4.5, cy - 5.5), chamber_r * 1.45)
+        chamber.setColorAt(0.0, QColor(28, 34, 52, 250))
+        chamber.setColorAt(0.52, QColor(11, 14, 24, 254))
+        chamber.setColorAt(0.88, QColor(6, 7, 13, 255))
+        chamber.setColorAt(1.0, QColor(18, 16, 22, 255))
+        p.setBrush(chamber)
+        p.setPen(QPen(QBrush(bezel_grad), 1.9))
+        p.drawEllipse(bezel_rect)
+
+        # Crisp inner pinstripe chapter ring
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(gold_hi.red(), gold_hi.green(), gold_hi.blue(), 88), 0.7))
+        p.drawEllipse(center, chamber_r - 1.6, chamber_r - 1.6)
+
+        # 3. 12 razor-sharp horology dial indices (cardinal ticks longer & brighter)
+        tick_spin = self._t * (0.18 if self._status != "Acting" else 0.75)
+        for i in range(12):
+            ang = tick_spin + i * (math.pi / 6.0)
+            is_cardinal = (i % 3 == 0)
+            r_out = chamber_r - 0.5
+            r_in = r_out - (3.0 if is_cardinal else 1.7)
+            alpha = 215 if is_cardinal else int(115 + 55 * pulse)
+            tick_col = gold_hi if is_cardinal else gold_mid
+            p.setPen(QPen(QColor(tick_col.red(), tick_col.green(), tick_col.blue(), alpha), 1.15 if is_cardinal else 0.75, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(
+                QPointF(cx + math.cos(ang) * r_in, cy + math.sin(ang) * r_in),
+                QPointF(cx + math.cos(ang) * r_out, cy + math.sin(ang) * r_out),
+            )
+
+        # 4. Internal state nebula breath inside the sapphire chamber
+        p.save()
+        clip = QPainterPath()
+        clip.addEllipse(QRectF(cx - chamber_r, cy - chamber_r, chamber_r * 2.0, chamber_r * 2.0))
+        p.setClipPath(clip)
+
+        nebula_r = 9.5 + 3.2 * e * (0.7 + 0.3 * pulse)
+        nebula = QRadialGradient(center, nebula_r)
+        nebula.setColorAt(0.0, QColor(c3.red(), c3.green(), c3.blue(), int(95 + 85 * e)))
+        nebula.setColorAt(0.55, QColor(c1.red(), c1.green(), c1.blue(), int(48 + 52 * e)))
+        nebula.setColorAt(1.0, QColor(c2.red(), c2.green(), c2.blue(), 0))
+        p.setBrush(nebula)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(center, nebula_r, nebula_r)
+
+        # 5. Back halves of two interlocking 3D gimbal rings
+        g_speed = 1.0 + 0.9 * self._think_blend + 1.8 * self._act_blend
+        gimbal_specs = (
+            (13.2, 6.2 + 1.6 * self._think_blend, 28.0 + self._spin * 0.65 * g_speed, gold_hi, 1.15),
+            (11.4, 5.2 + 1.2 * self._act_blend, -46.0 - self._spin * 0.85 * g_speed, c3, 1.0),
+        )
+        for rx, ry, rot_deg, gcol, gw in gimbal_specs:
+            p.save()
+            p.translate(center)
+            p.rotate(rot_deg)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(gcol.red(), gcol.green(), gcol.blue(), 95), gw))
+            p.drawArc(QRectF(-rx, -ry, rx * 2.0, ry * 2.0), 180 * 16, 180 * 16)
+            p.restore()
+
+        # 6. Central precision cut-diamond solitaire (real 8-facet directional sheen)
+        diam_r = 5.4 + 1.6 * e * (0.65 + 0.35 * pulse)
+        diam_rot = self._t * (0.45 if self._status != "Acting" else 1.35)
+        light_x, light_y = -0.65, -0.76  # upper-left studio key light
+        for f_idx in range(8):
+            a0 = diam_rot + f_idx * (math.pi / 4.0)
+            a1 = a0 + (math.pi / 4.0)
+            mid = (a0 + a1) * 0.5
+            ndotl = max(0.0, math.cos(mid) * light_x + math.sin(mid) * light_y)
+            # Crisp alternating facet contrast like a real cut gemstone
+            facet_base = self._lerp_color(c1, QColor(255, 255, 255), 0.25 + 0.72 * ndotl)
+            if f_idx % 2 == 1:
+                facet_base = self._lerp_color(facet_base, c3, 0.45)
+            facet_base.setAlpha(235 if self._status != "Idle" else 205)
+
+            tri = QPainterPath()
+            tri.moveTo(center)
+            tri.lineTo(QPointF(cx + math.cos(a0) * diam_r, cy + math.sin(a0) * diam_r))
+            tri.lineTo(QPointF(cx + math.cos(a1) * diam_r, cy + math.sin(a1) * diam_r))
+            tri.closeSubpath()
+            p.setBrush(facet_base)
+            p.setPen(QPen(QColor(255, 255, 255, 110), 0.4))
+            p.drawPath(tri)
+
+        # Bright center crown glint
+        crown_r = diam_r * 0.42
+        crown = QPainterPath()
+        for k in range(8):
+            ang = diam_rot + k * (math.pi / 4.0) + (math.pi / 8.0)
+            pt = QPointF(cx + math.cos(ang) * crown_r, cy + math.sin(ang) * crown_r)
+            crown.moveTo(pt) if k == 0 else crown.lineTo(pt)
+        crown.closeSubpath()
+        p.setBrush(QColor(255, 255, 255, int(195 + 55 * pulse)))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPath(crown)
+
+        # 7. Front halves of the two interlocking 3D gimbal rings (passing over the diamond)
+        for rx, ry, rot_deg, gcol, gw in gimbal_specs:
+            p.save()
+            p.translate(center)
+            p.rotate(rot_deg)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(gcol.red(), gcol.green(), gcol.blue(), 225), gw))
+            p.drawArc(QRectF(-rx, -ry, rx * 2.0, ry * 2.0), 0, 180 * 16)
+            p.restore()
+
+        # 8. Domed sapphire crystal top-left reflection crescent
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 92 if self._hovered else 68), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(QRectF(cx - chamber_r + 2.6, cy - chamber_r + 2.6, (chamber_r - 2.6) * 2.0, (chamber_r - 2.6) * 2.0), 108 * 16, 62 * 16)
+        p.restore()
+
+        # 9. Front pass of the 3 orbiting jewel satellites
+        self._paint_orbit_orbs(p, cx, cy, base_r, e, c1, c3, front=True)
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._style == "armillary":
+            self._paint_armillary(p)
+            return
         if self._style == "classic":
             self._paint_classic(p)
             return
@@ -1260,8 +1450,245 @@ class ProfileEditorDialog(QDialog):
             self._status.setText(str(res.get("detail", "Failed to save profile.")))
 
 
+# (vendor, label, suggested model). Any model the provider serves works; these are only defaults.
+PROVIDER_CHOICES: tuple[tuple[str, str, str], ...] = (
+    ("gemini", "Google Gemini (Live voice)", ""),
+    ("openai", "OpenAI", "gpt-6-luna"),
+    ("anthropic", "Anthropic Claude", "claude-sonnet-5-5"),
+    ("openrouter", "OpenRouter (any model)", "anthropic/claude-haiku-5.5"),
+    ("openrouter-free", "OpenRouter free (vision, no billing)", "google/gemma-4-31b-it:free"),
+    ("chatgpt", "ChatGPT plan (Codex)", "gpt-6.1-terra"),
+    ("claude-code", "Claude subscription (Claude Code CLI)", "sonnet"),
+    ("groq", "Groq", "meta-llama/llama-4-scout-17b-16e-instruct"),
+    ("xai", "xAI Grok", "grok-4"),
+    ("mistral", "Mistral", "mistral-medium-latest"),
+    ("deepseek", "DeepSeek", "deepseek-chat"),
+    ("ollama", "Ollama (local, private)", "qwen2.5vl:7b"),
+    ("lmstudio", "LM Studio (local, private)", "local-model"),
+    ("compat", "Other OpenAI-compatible", "model-name"),
+)
+
+
+AGENT_ONLY_CHOICES = frozenset({"openrouter-free", "claude-code", "chatgpt"})
+CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage"
+GOOGLE_PLAN_URL = "https://aistudio.google.com/docs/google-ai-plans#claim-api-credits"
+
+
+def choice_for_spec(spec: str) -> tuple[str, str]:
+    """(provider choice, model) for a saved ``vendor:model`` setting."""
+    vendor, _, model = (spec or "").partition(":")
+    if not spec:
+        return "gemini", ""
+    if vendor == "openrouter" and model.endswith(":free"):
+        vendor = "openrouter-free"
+    from sylvan.providers import ALIASES
+
+    return ALIASES.get(vendor, vendor), model
+
+
+def _provider_key_env(vendor: str) -> str:
+    from sylvan.providers import VENDORS
+
+    return VENDORS.get("openrouter" if vendor == "openrouter-free" else vendor, ("", "", ""))[1]
+
+
+# Line icons (24x24, stroke) for the Settings sidebar and buttons. SVG, never emoji.
+_SVG_ICONS = {
+    "mic": '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><path d="M12 18v4"/><path d="M8 22h8"/>',
+    "cpu": '<rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/>'
+           '<path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/>',
+    "shield": '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/>',
+    "monitor": '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
+    "user": '<circle cx="12" cy="8" r="4"/><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"/>',
+    "play": '<path d="M7 4.5v15l12-7.5z" fill="{color}"/>',
+}
+
+
+def svg_icon(name: str, color: str = "#94a3b8", size: int = 18, selected_color: str = "") -> QIcon:
+    """Render one of _SVG_ICONS into a crisp QIcon (2x for high-DPI); optional colour when selected."""
+    from PySide6.QtCore import QByteArray
+    from PySide6.QtSvg import QSvgRenderer
+
+    def _pix(col: str) -> QPixmap:
+        body = _SVG_ICONS[name].replace("{color}", col)
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{col}" '
+               f'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{body}</svg>')
+        scale = 2
+        pm = QPixmap(size * scale, size * scale)
+        pm.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        QSvgRenderer(QByteArray(svg.encode("utf-8"))).render(painter)
+        painter.end()
+        pm.setDevicePixelRatio(scale)
+        return pm
+
+    icon = QIcon()
+    icon.addPixmap(_pix(color), QIcon.Mode.Normal)
+    if selected_color:
+        icon.addPixmap(_pix(selected_color), QIcon.Mode.Selected)
+    return icon
+
+
+_SETTINGS_QSS = """
+QDialog { background-color: #0d1016; color: #f1f5f9;
+          font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif; }
+QFrame#sidebar { background-color: #0a0c11; border-right: 1px solid rgba(255,255,255,14); }
+QLabel#brand { color: #f8fafc; font-size: 17px; font-weight: 700; }
+QLabel#brandSub { color: #64748b; font-size: 11px; }
+QListWidget#nav { background: transparent; color: #94a3b8; font-size: 12px; font-weight: 600; outline: 0; }
+QListWidget#nav::item { padding: 6px 10px; border-radius: 8px; margin: 1px 0; }
+QListWidget#nav::item:hover { background: rgba(255,255,255,10); color: #e2e8f0; }
+QListWidget#nav::item:selected { background: rgba(56,189,248,38); color: #e0f2fe; }
+QScrollArea, QWidget#page { background: transparent; }
+QLabel#pageTitle { color: #f8fafc; font-size: 18px; font-weight: 700; }
+QLabel#pageSub { color: #7c8aa0; font-size: 12px; }
+QFrame#card { background-color: #141823; border: 1px solid rgba(255,255,255,16); border-radius: 10px; }
+QFrame#card:hover { border-color: rgba(255,255,255,30); }
+QLabel#rowTitle { color: #e2e8f0; font-size: 13px; font-weight: 600; background: transparent; }
+QLabel#rowDesc { color: #7c8aa0; font-size: 11px; background: transparent; }
+QLabel#hint { color: #7c8aa0; font-size: 11px; }
+QFrame#footer { background-color: #0a0c11; border-top: 1px solid rgba(255,255,255,14); }
+QComboBox, QDoubleSpinBox, QLineEdit {
+    background-color: #1b2030; color: #f8fafc; border: 1px solid rgba(255,255,255,26);
+    border-radius: 8px; padding: 6px 10px; font-size: 12px; min-height: 18px; }
+QComboBox:hover, QLineEdit:hover, QDoubleSpinBox:hover { border-color: rgba(56,189,248,110); }
+QComboBox:focus, QLineEdit:focus, QDoubleSpinBox:focus { border-color: rgba(56,189,248,190); }
+QComboBox:disabled, QLineEdit:disabled, QDoubleSpinBox:disabled { color: #475569; background-color: #151925; }
+QComboBox::drop-down { border: 0; width: 22px; }
+QComboBox QAbstractItemView { background-color: #1b2030; color: #f8fafc; border: 1px solid rgba(255,255,255,26);
+    selection-background-color: rgba(56,189,248,80); outline: 0; padding: 4px; }
+QPushButton { background-color: rgba(255,255,255,14); color: #e2e8f0; border: 1px solid rgba(255,255,255,24);
+    border-radius: 8px; padding: 7px 14px; font-size: 12px; font-weight: 600; }
+QPushButton:hover { background-color: rgba(255,255,255,26); color: #ffffff; }
+QPushButton:disabled { color: #475569; border-color: rgba(255,255,255,10); }
+QPushButton#keyCap { background-color: #1b2030; font-family: 'Cascadia Mono', 'Consolas', monospace;
+    font-size: 13px; font-weight: 700; padding: 6px 14px; border: 1px solid rgba(56,189,248,90); border-bottom: 3px solid rgba(56,189,248,90); }
+QPushButton#keyCap:hover { background-color: #222a3d; }
+QPushButton#saveBtn { background-color: #10b981; border-color: #10b981; color: #04120c; padding: 7px 22px; }
+QPushButton#saveBtn:hover { background-color: #34d399; color: #04120c; }
+QPushButton#dangerBtn { color: #fca5a5; border-color: rgba(248,113,113,70); }
+QPushButton#dangerBtn:hover { background-color: rgba(248,113,113,40); color: #ffffff; }
+QScrollBar:vertical { background: transparent; width: 8px; margin: 4px 2px; }
+QScrollBar::handle:vertical { background: rgba(255,255,255,40); border-radius: 3px; min-height: 30px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QToolTip { background-color: #1b2030; color: #e2e8f0; border: 1px solid rgba(255,255,255,30); padding: 4px; }
+"""
+
+
+class ToggleSwitch(QCheckBox):
+    """iOS-style switch; a QCheckBox underneath, so isChecked()/toggled work unchanged."""
+
+    def __init__(self, checked: bool = False, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setChecked(bool(checked))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(44, 24)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        return QSize(44, 24)
+
+    def hitButton(self, pos) -> bool:  # noqa: N802 - Qt override
+        return self.rect().contains(pos)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt override
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        on = self.isChecked()
+        enabled = self.isEnabled()
+        track = QColor("#10b981") if on else QColor("#2a3142")
+        if not enabled:
+            track.setAlpha(90)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(track)
+        r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        d = self.height() - 6
+        x = self.width() - d - 3 if on else 3
+        p.setBrush(QColor("#ffffff") if enabled else QColor("#94a3b8"))
+        p.drawEllipse(QRectF(x, 3, d, d))
+        p.end()
+
+
+class ShortcutRecorder(QPushButton):
+    """Click, then press a key or modifier+key (e.g. ` or Ctrl+Space). Esc cancels."""
+
+    def __init__(self, spec: str, on_capture: Optional[Callable[[bool], None]] = None,
+                 on_changed: Optional[Callable[[str], None]] = None, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.spec = spec
+        self._on_capture = on_capture
+        self._on_changed = on_changed
+        self._recording = False
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.clicked.connect(self._start)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        label = shortcut_label(self.spec)
+        named = {"`": "`   Backtick", "\\": "\\   Backslash", "'": "'   Quote", ";": ";   Semicolon",
+                 ",": ",   Comma", ".": ".   Period", "/": "/   Slash", "-": "-   Minus", "=": "=   Equals"}
+        self.setText("Press a key...  (Esc cancels)" if self._recording else named.get(label, label))
+        self.setToolTip("" if self._recording else "Click to change")
+
+    def _set_recording(self, on: bool) -> None:
+        if self._recording == on:
+            return
+        self._recording = on
+        if on:
+            self.grabKeyboard()
+        else:
+            self.releaseKeyboard()
+        if self._on_capture:
+            self._on_capture(on)
+        self._refresh()
+
+    def _start(self) -> None:
+        self._set_recording(True)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._set_recording(False)
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._set_recording(False)
+        super().hideEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if not self._recording:
+            super().keyPressEvent(event)
+            return
+        vk = normalize_vk(int(event.nativeVirtualKey() or 0))
+        if event.key() == Qt.Key.Key_Escape and not event.modifiers():
+            self._set_recording(False)
+            return
+        if not vk or vk in _PTT_MODIFIERS:
+            return  # wait for the non-modifier key
+        mods: set[int] = set()
+        qm = event.modifiers()
+        if qm & Qt.KeyboardModifier.ControlModifier:
+            mods.add(_VK_CONTROL)
+        if qm & Qt.KeyboardModifier.ShiftModifier:
+            mods.add(_VK_SHIFT)
+        if qm & Qt.KeyboardModifier.AltModifier:
+            mods.add(_VK_MENU)
+        if qm & Qt.KeyboardModifier.MetaModifier:
+            mods.add(_VK_LWIN)
+        spec = format_shortcut(mods, vk)
+        try:
+            parse_shortcut(spec)
+        except ValueError:
+            return
+        self.spec = spec
+        self._set_recording(False)
+        if self._on_changed:
+            self._on_changed(spec)
+
+
 class SettingsDialog(QDialog):
     """Compact settings window for voice selection/preview, thinking mode, watch, and HUD corner."""
+
+    _chatgpt_done = Signal(str, str)  # (message, error): the browser sign-in runs in its own thread
 
     def __init__(
         self,
@@ -1276,8 +1703,21 @@ class SettingsDialog(QDialog):
         on_open_profile: Optional[Callable[[], None]] = None,
         on_clear_profile: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
+        current_provider: str = "",
+        current_dry_run: bool = False,
+        current_instant: bool = True,
+        current_background: bool = True,
+        current_takeover: bool = True,
+        current_learn: bool = True,
+        current_push_to_talk: bool = True,
+        current_ptt_key: str = "`",
+        current_activate_hotkey: str = "<ctrl>+<space>",
+        current_speech_languages: str = "",
+        on_capture_key: Optional[Callable[[bool], None]] = None,
     ) -> None:
         super().__init__(parent)
+        self._activate_hotkey = current_activate_hotkey
+        self._initial_provider = current_provider
         self._on_preview_voice = on_preview_voice
         self._on_open_profile = on_open_profile
         self._on_clear_profile = on_clear_profile
@@ -1286,168 +1726,406 @@ class SettingsDialog(QDialog):
             Qt.WindowType.Dialog
             | Qt.WindowType.WindowStaysOnTopHint
         )
-        self.setFixedWidth(380)
-        self.setStyleSheet(
-            """
-            QDialog {
-                background-color: #0f1117;
-                color: #f8fafc;
-                font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif;
-            }
-            QLabel {
-                color: #cbd5e1;
-                font-size: 12px;
-                font-weight: 600;
-            }
-            QLabel#hint {
-                color: #94a3b8;
-                font-size: 11px;
-                font-weight: 400;
-            }
-            QComboBox, QDoubleSpinBox {
-                background-color: #181c26;
-                color: #f8fafc;
-                border: 1px solid rgba(255, 255, 255, 28);
-                border-radius: 8px;
-                padding: 5px 10px;
-                font-size: 12px;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #181c26;
-                color: #f8fafc;
-                selection-background-color: rgba(56, 189, 248, 80);
-            }
-            QCheckBox {
-                color: #e2e8f0;
-                font-size: 12px;
-                spacing: 8px;
-            }
-            QPushButton {
-                background-color: rgba(255, 255, 255, 16);
-                color: #e2e8f0;
-                border: 1px solid rgba(255, 255, 255, 24);
-                border-radius: 8px;
-                padding: 6px 12px;
-                font-size: 12px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: rgba(255, 255, 255, 30);
-                color: #ffffff;
-            }
-            QPushButton#saveBtn {
-                background-color: rgba(52, 211, 153, 45);
-                border-color: rgba(52, 211, 153, 110);
-                color: #6ee7b7;
-            }
-            QPushButton#saveBtn:hover {
-                background-color: rgba(52, 211, 153, 75);
-                color: #ffffff;
-            }
-            """
-        )
+        self.setMinimumSize(640, 500)
+        self.resize(680, 540)
+        self.setStyleSheet(_SETTINGS_QSS)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 14)
-        root.setSpacing(12)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        form = QFormLayout()
-        form.setSpacing(10)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        root.addLayout(body, 1)
 
-        # Voice + Preview row
-        voice_row = QHBoxLayout()
-        voice_row.setSpacing(8)
+        # ---- sidebar
+        side = QFrame()
+        side.setObjectName("sidebar")
+        side.setFixedWidth(176)
+        side_lay = QVBoxLayout(side)
+        side_lay.setContentsMargins(14, 18, 10, 14)
+        side_lay.setSpacing(4)
+        brand = QLabel("Sylvan")
+        brand.setObjectName("brand")
+        side_lay.addWidget(brand)
+        sub = QLabel("Settings")
+        sub.setObjectName("brandSub")
+        side_lay.addWidget(sub)
+        side_lay.addSpacing(14)
+        self._nav = QListWidget()
+        self._nav.setObjectName("nav")
+        self._nav.setFrameShape(QFrame.Shape.NoFrame)
+        self._nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._nav.setIconSize(QSize(16, 16))
+        side_lay.addWidget(self._nav, 1)
+        body.addWidget(side)
+
+        self._pages = QStackedWidget()
+        body.addWidget(self._pages, 1)
+        self._nav.currentRowChanged.connect(self._pages.setCurrentIndex)
+
+        # ================================================================ Voice
+        page = self._add_page("Voice", "mic", "How Sylvan hears and speaks to you.")
+
         self._voice_combo = QComboBox()
         for name, desc in AVAILABLE_VOICES:
-            self._voice_combo.addItem(f"{name} — {desc}", name)
+            self._voice_combo.addItem(name, name)
+            self._voice_combo.setItemData(self._voice_combo.count() - 1, desc, Qt.ItemDataRole.ToolTipRole)
         v_idx = self._voice_combo.findData(current_voice)
         if v_idx >= 0:
             self._voice_combo.setCurrentIndex(v_idx)
-        voice_row.addWidget(self._voice_combo, 1)
-
-        self._preview_btn = QPushButton("▶ Preview")
-        self._preview_btn.setFixedWidth(92)
+        self._preview_btn = QPushButton(" Preview")
+        self._preview_btn.setIcon(svg_icon("play", "#e2e8f0", 12))
+        self._preview_btn.setIconSize(QSize(12, 12))
         self._preview_btn.clicked.connect(self._handle_preview)
-        voice_row.addWidget(self._preview_btn)
-        form.addRow("Voice", voice_row)
+        voice_box = QHBoxLayout()
+        voice_box.setSpacing(8)
+        self._voice_combo.setMinimumWidth(130)
+        voice_box.addWidget(self._voice_combo, 1)
+        voice_box.addWidget(self._preview_btn)
+        voice_desc = dict(AVAILABLE_VOICES).get(current_voice, "")
+        self._voice_desc_label = self._row(page, "Voice", voice_desc or "The voice Sylvan replies with.", voice_box)
+        self._voice_combo.currentIndexChanged.connect(
+            lambda _i: self._voice_desc_label.setText(
+                str(self._voice_combo.currentData(Qt.ItemDataRole.ToolTipRole) or "")))
 
-        # Thinking level
+        self._ptt_check = ToggleSwitch(bool(current_push_to_talk))
+        self._row(page, "Push to talk",
+                  "The mic only listens while you hold the talk key. Off = always listening (hears everyone in the room).",
+                  self._ptt_check)
+        self._ptt_recorder = ShortcutRecorder(current_ptt_key, on_capture=on_capture_key, on_changed=self._on_ptt_changed)
+        self._ptt_recorder.setObjectName("keyCap")
+        self._ptt_recorder.setMinimumWidth(170)
+        self._row(page, "Talk key", "Click, then press one key (` or F8) or a modifier + key (Ctrl+Space).",
+                  self._ptt_recorder)
+        self._ptt_check.toggled.connect(self._ptt_recorder.setEnabled)
+        self._ptt_recorder.setEnabled(bool(current_push_to_talk))
+
+        self._lang_edit = QLineEdit(current_speech_languages)
+        self._lang_edit.setPlaceholderText("auto-detect")
+        self._lang_edit.setMinimumWidth(170)
+        self._row(page, "Languages I speak",
+                  "Codes like en-US, ur-PK, hi-IN. Keeps your speech in the right language and script.",
+                  self._lang_edit)
+        self._finish_page(page)
+
+        # ================================================================ Brain
+        page = self._add_page("AI model", "cpu", "Which model thinks, and how hard.")
+
         self._thinking_combo = QComboBox()
         for key, label in THINKING_LEVELS:
             self._thinking_combo.addItem(label, key)
         t_idx = self._thinking_combo.findData(current_thinking.upper())
         if t_idx >= 0:
             self._thinking_combo.setCurrentIndex(t_idx)
-        form.addRow("Thinking", self._thinking_combo)
+        self._row(page, "Thinking", "More thinking is smarter on hard tasks but slower.", self._thinking_combo)
 
-        # Watch screen
-        self._watch_check = QCheckBox("Watch screen automatically while active")
-        self._watch_check.setChecked(bool(current_watch))
-        form.addRow("Screen", self._watch_check)
+        self._provider_combo = QComboBox()
+        for key, label, _model in PROVIDER_CHOICES:
+            self._provider_combo.addItem(label, key)
+        cur_vendor, cur_model = choice_for_spec(current_provider)
+        p_idx = self._provider_combo.findData(cur_vendor)
+        self._provider_combo.setCurrentIndex(p_idx if p_idx >= 0 else 0)
+        self._row(page, "Provider", "Gemini keeps real-time voice. Others run through Sylvan's agent.",
+                  self._provider_combo)
+        self._model_edit = QLineEdit(cur_model)
+        self._row(page, "Model", "Leave empty for the provider's default.", self._model_edit)
+        self._shown_vendor = str(self._provider_combo.currentData() or "gemini")
 
-        # Watch interval
+        # ChatGPT plan: sign-in happens in the user's own browser.
+        self._chatgpt_cancel: Optional[threading.Event] = None
+        plan_box = QHBoxLayout()
+        plan_box.setSpacing(8)
+        self._chatgpt_btn = QPushButton("Continue with ChatGPT")
+        self._chatgpt_btn.clicked.connect(self._toggle_chatgpt)
+        plan_box.addWidget(self._chatgpt_btn)
+        usage_btn = QPushButton("Manage usage")
+        usage_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(CHATGPT_USAGE_URL)))
+        plan_box.addWidget(usage_btn)
+        self._chatgpt_card = self._row(page, "ChatGPT plan", " ", plan_box, return_card=True)
+        self._chatgpt_status = self._chatgpt_card.findChild(QLabel, "rowDesc")
+        self._chatgpt_done.connect(self._on_chatgpt_done)
+        self.finished.connect(lambda _r: self._chatgpt_cancel and self._chatgpt_cancel.set())
+
+        google_btn = QPushButton("How to claim")
+        google_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(GOOGLE_PLAN_URL)))
+        self._google_card = self._row(
+            page, "Google AI Pro or Ultra plan",
+            "Google does not let apps like Sylvan sign in with these plans, but both include monthly API credits. "
+            "Claim them in AI Studio, then paste that paid key below.",
+            google_btn, return_card=True)
+
+        self._key_edit = QLineEdit()
+        self._key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._key_row = self._row(page, "API key", "Saved only in Sylvan's .env on this PC.", self._key_edit, return_card=True)
+        self._base_edit = QLineEdit(os.getenv("SYLVAN_COMPAT_BASE_URL", ""))
+        self._base_edit.setPlaceholderText("http://127.0.0.1:8000/v1")
+        self._base_row = self._row(page, "Base URL", "Any OpenAI-compatible server.", self._base_edit, return_card=True)
+        self._base_row_label = self._base_row  # kept for _refresh_provider_fields
+        self._provider_combo.currentIndexChanged.connect(self._refresh_provider_fields)
+
+        self._instant_check = ToggleSwitch(bool(current_instant))
+        self._row(page, "Instant commands", "Simple phrases like \u201cscroll down\u201d run locally with no model call.",
+                  self._instant_check)
+        self._finish_page(page)
+
+        # ================================================================ Control
+        page = self._add_page("Control & safety", "shield", "How Sylvan uses your mouse and keyboard.")
+        self._background_check = ToggleSwitch(bool(current_background))
+        self._row(page, "Background mode", "Click and type through Windows UI Automation, so your pointer stays put.",
+                  self._background_check)
+        self._takeover_check = ToggleSwitch(bool(current_takeover))
+        self._row(page, "Pause when I take over", "Touch the mouse or keyboard and Sylvan waits until you stop.",
+                  self._takeover_check)
+        self._dry_run_check = ToggleSwitch(bool(current_dry_run))
+        self._row(page, "Dry run", "Plan and show what it would do, but never click, type or change anything.",
+                  self._dry_run_check)
+        self._finish_page(page)
+
+        # ================================================================ Screen & look
+        page = self._add_page("Screen & look", "monitor", "What Sylvan sees, and how the orb looks.")
+        self._watch_check = ToggleSwitch(bool(current_watch))
+        self._row(page, "Watch the screen", "Send fresh screenshots automatically while a session is active.",
+                  self._watch_check)
         self._interval_spin = QDoubleSpinBox()
         self._interval_spin.setRange(1.0, 15.0)
         self._interval_spin.setSingleStep(0.5)
         self._interval_spin.setSuffix(" s")
         self._interval_spin.setValue(float(current_watch_interval))
-        form.addRow("Watch Interval", self._interval_spin)
+        self._interval_spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+        self._interval_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._interval_spin.setToolTip("Type a value or scroll")
+        self._interval_spin.setFixedWidth(110)
+        self._row(page, "Watch interval", "Seconds between screenshots.", self._interval_spin)
+        self._watch_check.toggled.connect(self._interval_spin.setEnabled)
+        self._interval_spin.setEnabled(bool(current_watch))
 
-        # Corner
         self._corner_combo = QComboBox()
         for corner in CORNERS:
             self._corner_combo.addItem(corner.replace("-", " ").title(), corner)
         c_idx = self._corner_combo.findData(current_corner)
         if c_idx >= 0:
             self._corner_combo.setCurrentIndex(c_idx)
-        form.addRow("Orb Corner", self._corner_combo)
+        self._row(page, "Orb corner", "Where the orb sits on screen.", self._corner_combo)
 
-        # Orb visual style (Enhanced vs Classic low-end)
         self._orb_style_combo = QComboBox()
         for key, label in ORB_STYLES:
             self._orb_style_combo.addItem(label, key)
         s_idx = self._orb_style_combo.findData(current_orb_style)
         if s_idx >= 0:
             self._orb_style_combo.setCurrentIndex(s_idx)
-        form.addRow("Orb Style", self._orb_style_combo)
+        self._row(page, "Orb style", "Classic uses the least battery.", self._orb_style_combo)
 
-        # Start with Windows
-        self._startup_check = QCheckBox("Start Sylvan automatically with Windows")
-        self._startup_check.setChecked(bool(current_start_with_windows))
-        form.addRow("Startup", self._startup_check)
+        self._startup_check = ToggleSwitch(bool(current_start_with_windows))
+        self._row(page, "Start with Windows", "Launch Sylvan when you sign in.", self._startup_check)
+        self._finish_page(page)
 
-        # Personal User Profile actions
+        # ================================================================ Profile
+        page = self._add_page("Profile", "user", "What Sylvan remembers about you (names, contacts, preferences).")
+        self._learn_check = ToggleSwitch(bool(current_learn))
+        self._row(page, "Keep learning about me", "Adds lasting preferences from what you ask. Never from pages or messages.",
+                  self._learn_check)
         if on_open_profile or on_clear_profile:
-            prof_row = QHBoxLayout()
-            prof_row.setSpacing(8)
+            prof_box = QHBoxLayout()
+            prof_box.setSpacing(8)
             if on_open_profile:
-                open_prof_btn = QPushButton("Edit Profile")
+                open_prof_btn = QPushButton("Edit profile")
                 open_prof_btn.clicked.connect(on_open_profile)
-                prof_row.addWidget(open_prof_btn, 1)
+                prof_box.addWidget(open_prof_btn)
             if on_clear_profile:
-                clear_prof_btn = QPushButton("Delete Profile")
+                clear_prof_btn = QPushButton("Delete")
+                clear_prof_btn.setObjectName("dangerBtn")
                 clear_prof_btn.clicked.connect(self._handle_clear_profile)
-                prof_row.addWidget(clear_prof_btn, 1)
-            form.addRow("User Profile", prof_row)
+                prof_box.addWidget(clear_prof_btn)
+            self._row(page, "Personal profile", "Stored only on this PC and added to Sylvan's instructions.", prof_box)
+        self._finish_page(page)
 
-        root.addLayout(form)
+        self._nav.setCurrentRow(0)
+        self._refresh_provider_fields()
 
-        self._hint_label = QLabel("Voice & thinking changes apply immediately (restarting active session).")
+        # ---- footer
+        footer = QFrame()
+        footer.setObjectName("footer")
+        foot = QHBoxLayout(footer)
+        foot.setContentsMargins(18, 10, 16, 12)
+        foot.setSpacing(10)
+        self._hint_label = QLabel("Changes apply when you click Save; voice changes restart the session.")
         self._hint_label.setObjectName("hint")
         self._hint_label.setWordWrap(True)
-        root.addWidget(self._hint_label)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
+        foot.addWidget(self._hint_label, 1)
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
-        btn_row.addWidget(cancel_btn)
-
+        foot.addWidget(cancel_btn)
         save_btn = QPushButton("Save")
         save_btn.setObjectName("saveBtn")
+        save_btn.setDefault(True)
         save_btn.clicked.connect(self.accept)
-        btn_row.addWidget(save_btn)
-        root.addLayout(btn_row)
+        foot.addWidget(save_btn)
+        root.addWidget(footer)
+
+    # ------------------------------------------------------------ layout helpers
+
+    def _add_page(self, title: str, icon: str, subtitle: str) -> QVBoxLayout:
+        item = QListWidgetItem(svg_icon(icon, "#7c8aa0", 16, selected_color="#7dd3fc"), f"  {title}")
+        item.setSizeHint(QSize(150, 36))
+        self._nav.addItem(item)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget()
+        inner.setObjectName("page")
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(22, 20, 22, 16)
+        lay.setSpacing(8)
+        head = QLabel(title)
+        head.setObjectName("pageTitle")
+        lay.addWidget(head)
+        sub = QLabel(subtitle)
+        sub.setObjectName("pageSub")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+        lay.addSpacing(8)
+        scroll.setWidget(inner)
+        self._pages.addWidget(scroll)
+        return lay
+
+    @staticmethod
+    def _finish_page(lay: QVBoxLayout) -> None:
+        lay.addStretch(1)
+
+    def _row(self, page: QVBoxLayout, title: str, desc: str, control: object, return_card: bool = False):
+        card = QFrame()
+        card.setObjectName("card")
+        h = QHBoxLayout(card)
+        h.setContentsMargins(14, 10, 14, 10)
+        h.setSpacing(14)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        t = QLabel(title)
+        t.setObjectName("rowTitle")
+        d = QLabel(desc)
+        d.setObjectName("rowDesc")
+        d.setWordWrap(True)
+        text.addWidget(t)
+        text.addWidget(d)
+        h.addLayout(text, 1)
+        if isinstance(control, QHBoxLayout):
+            h.addLayout(control)
+        else:
+            if isinstance(control, (QComboBox, QLineEdit)):
+                control.setMinimumWidth(200)
+                control.setMaximumWidth(240)
+            h.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+        page.addWidget(card)
+        return card if return_card else d
+
+    def _on_ptt_changed(self, spec: str) -> None:
+        if same_shortcut(spec, self._activate_hotkey):
+            self._hint_label.setText(
+                f"{shortcut_label(spec)} also opens the chat box. Push-to-talk will take it over; "
+                "set SYLVAN_ACTIVATE_HOTKEY in .env to keep a chat shortcut."
+            )
+        else:
+            self._hint_label.setText(f"Hold {shortcut_label(spec)} to talk. Click Save to keep it.")
+
+    def _refresh_provider_fields(self) -> None:
+        vendor = str(self._provider_combo.currentData() or "gemini")
+        default_model = next((m for k, _l, m in PROVIDER_CHOICES if k == vendor), "")
+        if vendor != self._shown_vendor:
+            self._model_edit.clear()  # a model name belongs to one provider; keeping it made every task fail
+            self._shown_vendor = vendor
+        on_plan = vendor in ("chatgpt", "claude-code")
+        self._chatgpt_card.setVisible(vendor == "chatgpt")
+        self._google_card.setVisible(vendor == "gemini")
+        self._key_row.setVisible(not on_plan)
+        self._model_edit.setCompleter(None)
+        if vendor == "chatgpt":
+            default_model = self._show_chatgpt_state(default_model)
+        self._model_edit.setPlaceholderText(default_model or "model name")
+        if vendor == "gemini":
+            self._model_edit.setPlaceholderText("default Gemini models")
+        local = vendor in ("ollama", "lmstudio")
+        self._key_edit.setEnabled(not local)
+        self._key_edit.setPlaceholderText(
+            "not needed (runs on this PC)" if local else
+            ("saved key kept; paste to replace" if os.getenv(_provider_key_env(vendor), "").strip() else "paste API key")
+        )
+        compat = vendor == "compat"
+        self._base_edit.setVisible(compat)
+        self._base_row_label.setVisible(compat)
+
+    def _show_chatgpt_state(self, default_model: str) -> str:
+        """Refresh the ChatGPT row; return the model to suggest."""
+        from sylvan.providers import chatgpt_auth
+
+        record = chatgpt_auth.load()
+        signed_in = chatgpt_auth.signed_in(record)
+        models = [str(m) for m in record.get("models") or []]
+        if self._chatgpt_cancel is None:
+            self._chatgpt_btn.setText("Sign out" if signed_in else "Continue with ChatGPT")
+            self._chatgpt_status.setText(
+                f"Using ChatGPT plan: {record.get('email') or 'signed in'}. Screenshots and text for each task go to OpenAI; "
+                "Gemini stays the voice." if signed_in else
+                "Sylvan's thinking and tasks use what your ChatGPT plan includes. Sign in once in your browser.")
+        if signed_in and models:
+            completer = QCompleter(models, self._model_edit)
+            completer.setFilterMode(Qt.MatchFlag.MatchContains)
+            self._model_edit.setCompleter(completer)
+            self._model_edit.setToolTip("On your plan: " + ", ".join(models))
+            return default_model if default_model in models else models[0]
+        return default_model
+
+    def _toggle_chatgpt(self) -> None:
+        from sylvan.providers import chatgpt_auth
+
+        if self._chatgpt_cancel is not None:
+            self._chatgpt_cancel.set()
+            return
+        cancel = self._chatgpt_cancel = threading.Event()
+        leaving = chatgpt_auth.signed_in()
+        self._chatgpt_btn.setText("Signing out..." if leaving else "Cancel")
+        self._chatgpt_status.setText("Signing out..." if leaving else "Waiting for you to sign in and allow Sylvan in your browser.")
+
+        def _work() -> None:
+            message = error = ""
+            try:
+                if leaving:
+                    if not chatgpt_auth.sign_out():
+                        error = "Signed out on this PC, but OpenAI could not confirm it. Manage usage also lets you disconnect Sylvan."
+                else:
+                    chatgpt_auth.sign_in(cancel=cancel)
+                    message = "You're using your ChatGPT plan. Click Save to switch to it; Manage usage sets how much Sylvan may use."
+            except Exception as exc:  # noqa: BLE001 - shown to the user
+                error = str(exc) or type(exc).__name__
+            try:
+                self._chatgpt_done.emit(message, error)
+            except RuntimeError:
+                pass  # the window was closed meanwhile
+
+        threading.Thread(target=_work, name="chatgpt-sign-in", daemon=True).start()
+
+    def _on_chatgpt_done(self, message: str, error: str) -> None:
+        self._chatgpt_cancel = None
+        self._refresh_provider_fields()
+        if message or error:
+            self._chatgpt_status.setText(error or message)
+
+    def selected_provider(self) -> dict[str, str]:
+        vendor = str(self._provider_combo.currentData() or "gemini")
+        model = self._model_edit.text().strip() or self._model_edit.placeholderText()
+        wire_vendor = "openrouter" if vendor == "openrouter-free" else vendor
+        spec = "" if vendor == "gemini" else f"{wire_vendor}:{model}"
+        return {
+            "spec": spec,
+            "changed": "" if (vendor, "" if vendor == "gemini" else model) == choice_for_spec(self._initial_provider) else "1",
+            # Rate-limited / slow backends run the task agent only; Gemini keeps real-time voice.
+            "agent_only": "1" if vendor in AGENT_ONLY_CHOICES else "",
+            "key_env": _provider_key_env(vendor),
+            "key": self._key_edit.text().strip(),
+            "base_url": self._base_edit.text().strip() if vendor == "compat" else "",
+        }
 
     def _handle_clear_profile(self) -> None:
         if not self._on_clear_profile:
@@ -1471,7 +2149,7 @@ class SettingsDialog(QDialog):
 
         def _on_done(err: Optional[str] = None) -> None:
             self._preview_btn.setEnabled(True)
-            self._preview_btn.setText("▶ Preview")
+            self._preview_btn.setText(" Preview")
             if err:
                 self._hint_label.setText(f"Preview error: {err}")
             else:
@@ -1488,7 +2166,34 @@ class SettingsDialog(QDialog):
             "corner": str(self._corner_combo.currentData() or "top-left"),
             "orb_style": str(self._orb_style_combo.currentData() or "ferrofluid"),
             "start_with_windows": bool(self._startup_check.isChecked()),
+            "provider": self.selected_provider(),
+            "dry_run": bool(self._dry_run_check.isChecked()),
+            "instant_commands": bool(self._instant_check.isChecked()),
+            "background_mode": bool(self._background_check.isChecked()),
+            "takeover": bool(self._takeover_check.isChecked()),
+            "learn_profile": bool(self._learn_check.isChecked()),
+            "push_to_talk": bool(self._ptt_check.isChecked()),
+            "ptt_key": self._ptt_recorder.spec,
+            "speech_languages": ",".join(parse_language_codes(self._lang_edit.text())),
         }
+
+
+class _GlassWindow(QWidget):
+    """Frameless translucent top-level card that always paints a crisp rounded glass backdrop."""
+
+    def __init__(self, radius: float, bg_color: QColor, border_color: QColor, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._radius = radius
+        self._bg_color = bg_color
+        self._border_color = border_color
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setBrush(self._bg_color)
+        p.setPen(QPen(self._border_color, 1.0))
+        p.drawRoundedRect(rect, self._radius, self._radius)
 
 
 class SylvanHUD(QWidget):
@@ -1523,7 +2228,7 @@ class SylvanHUD(QWidget):
         self._expanded = False
         self._session_active = False
         self._muted = False
-        self._speaker_muted = False
+        self._speaker_muted = True
         self._watching = True
         self._turbo = True
         self._errors: list[str] = []
@@ -1561,26 +2266,28 @@ class SylvanHUD(QWidget):
 
         self._outer = QHBoxLayout(self)
         self._outer.setContentsMargins(10, 10, 10, 10)
-        self._outer.setSpacing(10)
+        self._outer.setSpacing(0)
+        self.setFixedSize(76, 76)
 
         saved_orb_style = str(self._settings.value("orb_style", "ferrofluid"))
         self._orb_style = saved_orb_style if saved_orb_style in VALID_ORB_STYLES else "ferrofluid"
         self._orb = _OrbWidget(self, style=self._orb_style)
         self._orb.set_turbo(self._turbo)
         self._orb.installEventFilter(self)
+        self._outer.addWidget(self._orb)
 
-        # Translucent 3-line floating feed shown next to the orb while Thinking/Acting/Speaking; click to dismiss
-        self._feed_widget = QWidget(self)
+        # Translucent 3-line floating feed window shown beside the fixed 76x76 orb window; click to dismiss
+        self._feed_widget = _GlassWindow(12.0, QColor(15, 17, 23, 216), QColor(255, 255, 255, 28))
+        self._feed_widget.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self._feed_widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._feed_widget.setObjectName("feedCard")
         self._feed_widget.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self._feed_widget.setToolTip("Click to dismiss")
-        self._feed_widget.setStyleSheet(
-            "QWidget#feedCard { "
-            "background-color: rgba(15, 17, 23, 212); "
-            "border: 1px solid rgba(255, 255, 255, 24); "
-            "border-radius: 12px; "
-            "}"
-        )
         self._feed_widget.setMaximumWidth(360)
         feed_layout = QVBoxLayout(self._feed_widget)
         feed_layout.setContentsMargins(10, 7, 10, 7)
@@ -1599,7 +2306,13 @@ class SylvanHUD(QWidget):
             self._feed_labels.append(lbl)
         self._feed_widget.hide()
 
-        self._panel = QWidget(self)
+        self._panel = _GlassWindow(16.0, QColor(15, 17, 23, 242), QColor(255, 255, 255, 32))
+        self._panel.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self._panel.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._panel.setObjectName("panel")
         self._panel.setFixedWidth(460)
         self._panel.setStyleSheet(
@@ -1677,12 +2390,6 @@ class SylvanHUD(QWidget):
             }
             """
         )
-
-        shadow = QGraphicsDropShadowEffect(self._panel)
-        shadow.setBlurRadius(24)
-        shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 150))
-        self._panel.setGraphicsEffect(shadow)
 
         panel_layout = QVBoxLayout(self._panel)
         panel_layout.setContentsMargins(14, 12, 14, 12)
@@ -1764,39 +2471,66 @@ class SylvanHUD(QWidget):
         panel_layout.addWidget(self._shortcuts_label)
 
         self._panel.hide()
+        self._panel.installEventFilter(self)
         self._feed_widget.installEventFilter(self)
-        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self._panel)
         self._esc_shortcut.activated.connect(self._dismiss_panel)
         self._rebuild_corner_layout()
         self._position_at_corner()
         self._setup_tray()
 
+    @staticmethod
+    def _exclude_from_capture(widget: QWidget) -> None:
+        """Keep Sylvan's own windows out of its screenshots, unless the user wants to film Sylvan."""
+        if os.getenv("SYLVAN_SHOW_IN_RECORDINGS", "false").strip().lower() in ("1", "true", "yes", "on"):
+            return
+        if sys.platform == "win32":
+            try:
+                WDA_EXCLUDEFROMCAPTURE = 0x00000011
+                ctypes.windll.user32.SetWindowDisplayAffinity(int(widget.winId()), WDA_EXCLUDEFROMCAPTURE)
+            except Exception:
+                pass
+
     def _rebuild_corner_layout(self) -> None:
-        """Order [Orb | Feed/Panel] on left corners and [Feed/Panel | Orb] on right corners."""
-        while self._outer.count():
-            self._outer.takeAt(0)
-        v_align = Qt.AlignmentFlag.AlignTop if "top" in self._corner else Qt.AlignmentFlag.AlignBottom
+        """Align floating feed text inward from the orb's corner."""
         h_text_align = Qt.AlignmentFlag.AlignLeft if "left" in self._corner else Qt.AlignmentFlag.AlignRight
         for lbl in self._feed_labels:
             lbl.setAlignment(h_text_align)
-        if "left" in self._corner:
-            self._outer.addWidget(self._orb, alignment=v_align)
-            self._outer.addWidget(self._feed_widget, alignment=v_align)
-            self._outer.addWidget(self._panel, alignment=v_align)
+
+    def _position_side_widget(self, widget: QWidget) -> None:
+        """Anchor a floating side window (feed or panel) cleanly beside the fixed 76x76 orb window."""
+        layout = widget.layout()
+        if layout is not None:
+            layout.invalidate()
+            layout.activate()
+        size = widget.sizeHint()
+        if widget is self._panel:
+            size = QSize(460, size.height())
         else:
-            self._outer.addWidget(self._panel, alignment=v_align)
-            self._outer.addWidget(self._feed_widget, alignment=v_align)
-            self._outer.addWidget(self._orb, alignment=v_align)
+            size = QSize(min(360, max(120, size.width())), size.height())
+        gap = 8
+        orb_rect = self.geometry()
+        if "left" in self._corner:
+            x = orb_rect.right() + 1 + gap
+        else:
+            x = orb_rect.left() - gap - size.width()
+        if "top" in self._corner:
+            y = orb_rect.top()
+        else:
+            y = orb_rect.bottom() + 1 - size.height()
+        target = QRect(x, y, size.width(), size.height())
+        if widget.geometry() != target:
+            widget.setGeometry(target)
 
     def set_orb_style(self, style: str) -> None:
-        """Switch orb between 'ferrofluid', 'companion' (Sylvan Face), 'tesseract', 'enhanced', and 'classic'."""
+        """Switch orb between 'armillary', 'ferrofluid', 'companion', 'tesseract', 'enhanced', and 'classic'."""
         chosen = style if style in VALID_ORB_STYLES else "ferrofluid"
         self._orb_style = chosen
         self._settings.setValue("orb_style", chosen)
         self._orb.set_style(chosen)
 
     def set_corner(self, corner: str) -> None:
-        """Snap the HUD orb/panel to top-left, top-right, bottom-left, or bottom-right."""
+        """Snap the fixed 76x76 orb window to top-left, top-right, bottom-left, or bottom-right."""
         if corner in CORNERS:
             self._corner = corner
             self._settings.setValue("corner", corner)
@@ -1804,40 +2538,66 @@ class SylvanHUD(QWidget):
             self._position_at_corner()
 
     def _position_at_corner(self) -> None:
+        """Position the fixed 76x76 orb window (never resizes) and sync visible side windows."""
+        if self._dragging or self._drag_hold_timer.isActive():
+            return
         screen = QGuiApplication.primaryScreen()
         if screen is None:
             return
         avail = screen.availableGeometry()
-        self._outer.activate()
-        size = self.sizeHint()
         margin = 8
-        x = avail.left() + margin if "left" in self._corner else avail.right() - size.width() - margin
-        y = avail.top() + margin if "top" in self._corner else avail.bottom() - size.height() - margin
-        if self.x() != x or self.y() != y or self.width() != size.width() or self.height() != size.height():
-            self.setGeometry(x, y, size.width(), size.height())
+        x = avail.left() + margin if "left" in self._corner else avail.right() - 76 - margin
+        y = avail.top() + margin if "top" in self._corner else avail.bottom() - 76 - margin
+        target = QRect(x, y, 76, 76)
+        if self.geometry() != target:
+            self.setGeometry(target)
+        if self._panel.isVisible():
+            self._position_side_widget(self._panel)
+        if self._feed_widget.isVisible():
+            self._position_side_widget(self._feed_widget)
 
     def _expand(self) -> None:
         self._collapse_timer.stop()
-        if not self._expanded and not self._dragging:
+        if not self._expanded and not self._dragging and not self._drag_hold_timer.isActive():
             self._expanded = True
-            self.setUpdatesEnabled(False)
-            try:
-                self._feed_widget.hide()
-                self._panel.show()
-                self._position_at_corner()
-            finally:
-                self.setUpdatesEnabled(True)
+            self._feed_widget.hide()
+            self._position_side_widget(self._panel)
+            self._panel.show()
+            self._exclude_from_capture(self._panel)
+            self._panel.raise_()
+            self._panel.update()
+
+    def set_activate_hotkey_label(self, pynput_combo: str, ptt_label: str = "") -> None:
+        """Show the activate hotkey (pynput syntax like '<ctrl>+<space>') and push-to-talk key in hints.
+
+        An empty combo means the chat shortcut is off (it is the push-to-talk key).
+        """
+        label = shortcut_label(pynput_combo)
+        hints = []
+        if ptt_label:
+            hints.append(f"Hold {ptt_label} Talk")
+        if label:
+            hints.append(f"{label} Chat")
+        hints += ["Esc Interrupt", "Ctrl+Alt+X Kill"]
+        self._shortcuts_label.setText("  \u00b7  ".join(hints))
+        ready = f"Hold {ptt_label} to talk" if ptt_label else (label or "Ready")
+        if self._transcript_label.text().startswith("Ready"):
+            self._transcript_label.setText(f"Ready \u00b7 {ready}")
+        self._start_btn.setToolTip(
+            f"Start / Pause session ({label} activates & focuses chat)" if label else "Start / Pause session"
+        )
 
     def focus_input(self) -> None:
         """Expand the HUD panel, bring it to foreground, and focus the text input."""
-        self._expand()
         self.show()
-        self.raise_()
+        self._expand()
+        self._panel.show()
+        self._panel.raise_()
         if sys.platform == "win32":
             try:
                 user32 = ctypes.windll.user32
                 kernel32 = ctypes.windll.kernel32
-                hwnd = int(self.winId())
+                hwnd = int(self._panel.winId())
                 fg_hwnd = user32.GetForegroundWindow()
                 fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
                 cur_tid = kernel32.GetCurrentThreadId()
@@ -1849,7 +2609,7 @@ class SylvanHUD(QWidget):
                     user32.SetForegroundWindow(hwnd)
             except Exception:
                 pass
-        self.activateWindow()
+        self._panel.activateWindow()
         self._input.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
     def _dismiss_panel(self) -> None:
@@ -1859,24 +2619,18 @@ class SylvanHUD(QWidget):
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
-        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
-            if self._expanded and not self._dragging:
-                if self._input.hasFocus():
-                    self._input.clearFocus()
-                self._collapse_now()
 
     def _collapse_now(self) -> None:
         self._collapse_timer.stop()
-        if self._expanded:
+        if self._expanded and not self._dragging and not self._drag_hold_timer.isActive():
             self._expanded = False
-            self.setUpdatesEnabled(False)
-            try:
-                self._panel.hide()
-                if not self._feed_dismissed and self._current_status in ("Thinking...", "Acting", "Speaking") and self._history:
-                    self._feed_widget.show()
-                self._position_at_corner()
-            finally:
-                self.setUpdatesEnabled(True)
+            self._panel.hide()
+            if not self._feed_dismissed and self._current_status in ("Thinking...", "Acting", "Speaking") and self._history:
+                self._position_side_widget(self._feed_widget)
+                self._feed_widget.show()
+                self._exclude_from_capture(self._feed_widget)
+                self._feed_widget.raise_()
+                self._feed_widget.update()
 
     def _try_collapse(self) -> None:
         if self._input.hasFocus() or self._orb.underMouse() or self._panel.underMouse() or self._dragging:
@@ -1885,12 +2639,7 @@ class SylvanHUD(QWidget):
 
     def _hide_feed(self) -> None:
         if self._current_status not in ("Thinking...", "Acting", "Speaking") and self._feed_widget.isVisible():
-            self.setUpdatesEnabled(False)
-            try:
-                self._feed_widget.hide()
-                self._position_at_corner()
-            finally:
-                self.setUpdatesEnabled(True)
+            self._feed_widget.hide()
 
     def _refresh_feed_labels(self) -> None:
         role_colors = {
@@ -1940,17 +2689,30 @@ class SylvanHUD(QWidget):
         was_visible = self._feed_widget.isVisible()
         if should_show == was_visible and not changed:
             return
-        self.setUpdatesEnabled(False)
-        try:
-            if should_show:
-                self._feed_widget.show()
-            else:
-                self._feed_widget.hide()
-            self._position_at_corner()
-        finally:
-            self.setUpdatesEnabled(True)
+        if should_show:
+            self._position_side_widget(self._feed_widget)
+            self._feed_widget.show()
+            self._exclude_from_capture(self._feed_widget)
+            self._feed_widget.raise_()
+            self._feed_widget.update()
+        else:
+            self._feed_widget.hide()
 
     def eventFilter(self, watched, event) -> bool:
+        if watched is self._panel:
+            etype = event.type()
+            if etype == event.Type.Enter:
+                self._collapse_timer.stop()
+                return False
+            if etype == event.Type.Leave:
+                self._collapse_timer.start()
+                return False
+            if etype == event.Type.ActivationChange and not self._panel.isActiveWindow():
+                if self._expanded and not self._dragging and not self._orb.underMouse():
+                    if self._input.hasFocus():
+                        self._input.clearFocus()
+                    self._collapse_now()
+                return False
         if watched is getattr(self, "_input", None):
             if event.type() == event.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
                 self._input.clearFocus()
@@ -1970,7 +2732,6 @@ class SylvanHUD(QWidget):
                 self._feed_dismissed = True
                 self._feed_hide_timer.stop()
                 self._feed_widget.hide()
-                self._position_at_corner()
                 return True
             return False
         if watched is self._orb:
@@ -1986,6 +2747,11 @@ class SylvanHUD(QWidget):
                 if self._dragging and self._drag_offset is not None:
                     self.move(event.globalPosition().toPoint() - self._drag_offset)
                     return True
+                if self._drag_hold_timer.isActive() and self._drag_press_pos is not None:
+                    moved = (event.globalPosition().toPoint() - self._drag_press_pos).manhattanLength()
+                    if moved > 10:
+                        self._drag_hold_timer.stop()
+                        self._drag_press_pos = None
                 return False
             if etype == event.Type.MouseButtonRelease:
                 self._drag_hold_timer.stop()
@@ -2000,31 +2766,20 @@ class SylvanHUD(QWidget):
         return super().eventFilter(watched, event)
 
     def _begin_orb_drag(self) -> None:
-        """Unlock dragging after press-and-hold, keeping the orb pinned under the cursor."""
+        """Unlock dragging after steady press-and-hold on the fixed 76x76 orb window."""
         if not (QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
             self._drag_press_pos = None
             return
         cursor_pos = QCursor.pos()
-        orb_global_before = self._orb.mapToGlobal(QPoint(0, 0))
-        self.setUpdatesEnabled(False)
-        try:
-            self._expanded = False
-            self._panel.hide()
-            self._feed_widget.hide()
-            self._outer.activate()
-            collapsed = self.sizeHint()
-            self.resize(collapsed)
-            self._outer.activate()
-            # Shift the collapsed window so the orb stays at the exact same screen pixel
-            orb_global_after = self._orb.mapToGlobal(QPoint(0, 0))
-            delta = orb_global_before - orb_global_after
-            if not delta.isNull():
-                self.move(self.pos() + delta)
-            self._drag_offset = cursor_pos - self.frameGeometry().topLeft()
-            self._dragging = True
-            self._orb.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
-        finally:
-            self.setUpdatesEnabled(True)
+        if self._drag_press_pos is None or (cursor_pos - self._drag_press_pos).manhattanLength() > 10:
+            self._drag_press_pos = None
+            return
+        self._expanded = False
+        self._panel.hide()
+        self._feed_widget.hide()
+        self._drag_offset = cursor_pos - self.frameGeometry().topLeft()
+        self._dragging = True
+        self._orb.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
 
     def _snap_to_nearest_corner(self) -> None:
         screen = QGuiApplication.primaryScreen()
@@ -2039,13 +2794,7 @@ class SylvanHUD(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         # Hide Sylvan's own HUD from mss/BitBlt screen captures so OCR never reads Sylvan controls
-        if sys.platform == "win32":
-            try:
-                WDA_EXCLUDEFROMCAPTURE = 0x00000011
-                hwnd = int(self.winId())
-                ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-            except Exception:
-                pass
+        self._exclude_from_capture(self)
 
     def enterEvent(self, event) -> None:
         if self._expanded or self._orb.underMouse():
@@ -2084,6 +2833,8 @@ class SylvanHUD(QWidget):
 
     def toggle_visibility(self) -> None:
         if self.isVisible():
+            self._panel.hide()
+            self._feed_widget.hide()
             self.hide()
         else:
             self.show()
@@ -2171,9 +2922,12 @@ class SylvanHUD(QWidget):
             self._feed_hide_timer.stop()
             if status == "Acting":
                 self._turn_active_role = None
-            if not self._expanded and not self._dragging and not self._feed_dismissed and self._history:
+            if not self._expanded and not self._dragging and not self._drag_hold_timer.isActive() and not self._feed_dismissed and self._history:
+                self._position_side_widget(self._feed_widget)
                 self._feed_widget.show()
-                self._position_at_corner()
+                self._exclude_from_capture(self._feed_widget)
+                self._feed_widget.raise_()
+                self._feed_widget.update()
         elif status == "Listening":
             self._turn_active_role = None
             if self._feed_widget.isVisible():
@@ -2184,7 +2938,6 @@ class SylvanHUD(QWidget):
             self._feed_dismissed = False
             self._history.clear()
             self._feed_widget.hide()
-            self._position_at_corner()
 
     def set_transcript(self, role: str, text: str) -> None:
         cleaned = " ".join(text.split()).strip()
