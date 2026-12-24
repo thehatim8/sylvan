@@ -274,6 +274,24 @@ def _is_meaningful_control(ctrl_type: str, name: str, node: Any) -> bool:
     return bool(name)
 
 
+def is_pinned_label(name: str) -> bool:
+    """Chrome says "Inbox - Pinned", sometimes with more behind it: "Inbox - Pinned - High memory usage - 120 MB"."""
+    return bool(re.search(r"(?:^|\s-\s)pinned(?:\s-\s|$)", name.lower()))
+
+
+# What Chrome adds behind a page's own title in its tab labels, in any combination.
+_TAB_STATUS_RE = re.compile(
+    r"\s-\s(?:pinned|audio playing|audio muted|muted|(?:high )?memory usage(?:\s-\s[\d.,]+\s*[kmgt]?b)?)$", re.IGNORECASE)
+
+
+def page_title_of_tab(name: str) -> str:
+    """The page's own title: "Inbox - Gmail - Pinned - Memory usage - 120 MB" is "Inbox - Gmail"."""
+    title = str(name or "").strip()
+    while (shorter := _TAB_STATUS_RE.sub("", title).strip()) != title:
+        title = shorter
+    return title
+
+
 def get_chrome_tabs_uia(max_tabs: int = 50) -> list[dict[str, Any]]:
     """Fast targeted UIA scan of Chrome's tab strip (skips DocumentControl web content)."""
     try:
@@ -314,7 +332,7 @@ def get_chrome_tabs_uia(max_tabs: int = 50) -> list[dict[str, Any]]:
                         cy = int((rect.top + rect.bottom) / 2)
                         if v_left <= cx < v_right and v_top <= cy < v_bottom:
                             low_name = name.lower()
-                            is_pinned = low_name.endswith("- pinned") or low_name.endswith("pinned")
+                            is_pinned = is_pinned_label(low_name)
                             is_selected = False
                             try:
                                 pat = node.GetSelectionItemPattern()
@@ -324,7 +342,7 @@ def get_chrome_tabs_uia(max_tabs: int = 50) -> list[dict[str, Any]]:
                                 pass
                             tabs.append({
                                 "index": len(tabs) + 1,
-                                "title": name[:80],
+                                "title": page_title_of_tab(name)[:120],
                                 "x": cx,
                                 "y": cy,
                                 "selected": is_selected,
@@ -384,6 +402,14 @@ def get_chrome_address_bar_url() -> str:
         return ""
 
 
+def menu_item_rank(name: str, targets: tuple[str, ...]) -> Optional[int]:
+    """0 = the item itself ("Copy", "Copy\tCtrl+C"), 1 = only starts with it ("Copy as path"), None = something else."""
+    low = name.replace("&", "").strip().lower()
+    if any(low == t or low.startswith(f"{t}\t") for t in targets):
+        return 0
+    return 1 if any(low.startswith(f"{t} ") for t in targets) else None
+
+
 def find_menu_item_uia(labels: tuple[str, ...]) -> Optional[dict[str, Any]]:
     """Locate a visible context-menu item matching any label in labels via UIA."""
     if os.getenv("PYTEST_CURRENT_TEST"):
@@ -439,6 +465,7 @@ def find_menu_item_uia(labels: tuple[str, ...]) -> Optional[dict[str, Any]]:
                 return None
 
             visited_count = 0
+            close: Optional[dict[str, Any]] = None  # "Copy as path" when asked for "Copy": only if there is no "Copy"
             while queue and visited_count < 600:
                 node, depth = queue.popleft()
                 visited_count += 1
@@ -449,21 +476,24 @@ def find_menu_item_uia(labels: tuple[str, ...]) -> Optional[dict[str, Any]]:
                     continue
                 if ctype == "MenuItemControl":
                     name = (getattr(node, "Name", "") or "").strip()
-                    low = name.replace("&", "").strip().lower()
-                    if any(low == t or low.startswith(f"{t}\t") or low.startswith(f"{t} ") for t in targets):
+                    rank = menu_item_rank(name, targets)
+                    if rank == 0 or (rank == 1 and close is None):
                         rect = getattr(node, "BoundingRectangle", None)
                         if rect and rect.width() > 0 and rect.height() > 0:
-                            return {
+                            hit = {
                                 "name": name,
                                 "x": int((rect.left + rect.right) / 2),
                                 "y": int((rect.top + rect.bottom) / 2),
                             }
+                            if rank == 0:
+                                return hit
+                            close = hit
                 try:
                     for child in node.GetChildren():
                         queue.append((child, depth + 1))
                 except Exception:
                     continue
-            return None
+            return close
     except Exception:
         return None
 

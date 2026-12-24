@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -49,6 +50,7 @@ from sylvan.windows.uia import (
     ElementRegistry,
     find_editable_controls_uia,
     find_menu_item_uia,
+    page_title_of_tab,
     get_active_window_summary,
     get_chrome_address_bar_url,
     get_chrome_tabs_uia,
@@ -157,11 +159,30 @@ def _normalize_mouse_button(button: str) -> str:
     return b if b in ("left", "right", "middle") else "left"
 
 
+def same_window_title(a: str, b: str) -> bool:
+    """Whether two titles are the same window: invisible marks and a leading unread count "(3)" or clock do not count.
+
+    Only at the start: "invoice (1).pdf" and "invoice (2).pdf" are different documents.
+    """
+    def _norm(title: str) -> str:
+        text = "".join(ch for ch in str(title or "") if unicodedata.category(ch) != "Cf")
+        text = re.sub(r"^\s*(?:\(\d+\+?\)|\d{1,3}:\d{2}(?::\d{2})?)(?=\s)", " ", text)
+        return " ".join(text.split()).lower()
+
+    return a == b or _norm(a) == _norm(b)
+
+
+# When the last click was a right-click: a context menu is probably open, and the next click is meant for it.
+_MENU_OPEN_S = 20.0
+_last_right_click = [0.0]
+
+
 def _human_click(
     x: int, y: int, clicks: int = 1, button: str = "left", pass_button_args: bool = True, background_ok: bool = True
 ) -> None:
     """Move cursor slightly, then perform a held mouseDown/mouseUp click for DirectX/Roblox/Electron compatibility."""
     btn = _normalize_mouse_button(button)
+    _last_right_click[0] = time.monotonic() if btn == "right" else 0.0
     if not getattr(pyautogui.click, "__module__", "").startswith("pyautogui"):
         if pass_button_args:
             pyautogui.click(x=x, y=y, clicks=clicks, button=btn)
@@ -467,8 +488,8 @@ def tab_title_matches_site(title: str, terms: list[str]) -> bool:
     "Instagram \u2022 Direct"). "Report - Google Sheets" is Google Sheets, not google.com, and
     "Microsoft Teams" is not microsoft.com.
     """
-    raw = re.sub(r"^\(\d+\)\s*", "", str(title or "").strip().lower())  # "(3) WhatsApp"
-    raw = re.sub(r"\s*-\s*(?:pinned|audio playing|muted)$", "", raw)
+    raw = page_title_of_tab(title).lower()
+    raw = re.sub(r"^(?:\(\d+\+?\)|\d{1,3}:\d{2}(?::\d{2})?)[\s|]*", "", raw)  # "(3) WhatsApp", "0:04:30 | Jibble"
     if not raw:
         return False
     segments = [seg.strip() for seg in _TITLE_SEPARATORS_RE.split(raw)]
@@ -1322,12 +1343,18 @@ class WindowsActions:
         stale_cache = bool(
             fg_title
             and self.registry.window_title
-            and fg_title != self.registry.window_title
+            and not same_window_title(fg_title, self.registry.window_title)
             and "SylvanHUD" not in fg_title
         )
+        # A menu just opened by a right-click is what the user means: "Pin" is its item, not "Downloads - pinned" elsewhere.
+        menu_item = None
+        if time.monotonic() - _last_right_click[0] < _MENU_OPEN_S:
+            menu_item = await asyncio.to_thread(find_menu_item_uia, (text_query,))
         elem = None if stale_cache else self.registry.find_by_text(text_query, prefer_content_y=content_y)
+        if menu_item is not None:
+            elem = {"type": "MenuItem", **menu_item}
         interactive_uia = {"Button", "MenuItem", "TabItem", "Hyperlink", "CheckBox", "RadioButton", "ListItem"}
-        has_interactive_content = (
+        has_interactive_content = menu_item is not None or (
             elem is not None
             and elem.get("type") in interactive_uia
             and (content_y == 0 or int(elem.get("y", 0)) > content_y)
@@ -1391,7 +1418,7 @@ class WindowsActions:
         stale_cache = bool(
             fg_title
             and self.registry.window_title
-            and fg_title != self.registry.window_title
+            and not same_window_title(fg_title, self.registry.window_title)
             and "SylvanHUD" not in fg_title
         )
         elem = None if stale_cache else self.registry.find_by_text(text_query, prefer_content_y=content_y)
@@ -1437,7 +1464,7 @@ class WindowsActions:
         if (
             fg_title
             and self.registry.window_title
-            and fg_title != self.registry.window_title
+            and not same_window_title(fg_title, self.registry.window_title)
             and "SylvanHUD" not in fg_title
         ):
             return {
@@ -1489,7 +1516,7 @@ class WindowsActions:
         stale_cache = bool(
             fg_title
             and self.registry.window_title
-            and fg_title != self.registry.window_title
+            and not same_window_title(fg_title, self.registry.window_title)
             and "SylvanHUD" not in fg_title
         )
         q_lower = text_query.strip().lower()
@@ -1657,7 +1684,7 @@ class WindowsActions:
         if (
             fg_title
             and self.registry.window_title
-            and fg_title != self.registry.window_title
+            and not same_window_title(fg_title, self.registry.window_title)
             and "SylvanHUD" not in fg_title
         ):
             return {
@@ -1706,7 +1733,7 @@ class WindowsActions:
         if (
             fg_title
             and self.registry.window_title
-            and fg_title != self.registry.window_title
+            and not same_window_title(fg_title, self.registry.window_title)
             and "SylvanHUD" not in fg_title
         ):
             return {
@@ -3160,8 +3187,21 @@ class WindowsActions:
         mx, my = int(menu_hit["x"]), int(menu_hit["y"])
         self._notify_click(mx, my)
         await asyncio.to_thread(_human_click, mx, my, 1, "left", True)
-        await asyncio.sleep(0.15)
         self.registry.clear()
+        # Look again: a click that missed must not be reported as done.
+        now: list[dict[str, Any]] = []
+        for _ in range(5):
+            await asyncio.sleep(0.0 if os.getenv("PYTEST_CURRENT_TEST") else 0.2)
+            now = await asyncio.to_thread(get_chrome_tabs_uia, 50)
+            pinned_now = sum(1 for t in now if t.get("pinned")) - sum(1 for t in tabs if t.get("pinned"))
+            if now and pinned_now == (1 if want_pin else -1):
+                break
+        else:
+            if not now:
+                return {"status": "error", "detail": f"Chose '{menu_hit['name']}' for '{target_tab['title']}', but Chrome's tabs "
+                                                     "could not be read to confirm it. Look at the screen."}
+            return {"status": "error", "detail": f"Chose '{menu_hit['name']}' but '{target_tab['title']}' is still "
+                                                 f"{'not pinned' if want_pin else 'pinned'}. Call browser_pin_tab once more."}
         return {
             "status": "ok",
             "pinned": want_pin,
@@ -3244,8 +3284,11 @@ class WindowsActions:
             if pin and nav_res.get("status") == "ok":
                 pin_res = await self.browser_pin_tab(query="", pinned=True)
                 nav_res["pinned"] = pin_res.get("status") == "ok"
-                if pin_res.get("detail"):
-                    nav_res["detail"] = f"{nav_res.get('detail', '')} ({pin_res['detail']})".strip()
+                note = str(pin_res.get("detail") or "")
+                if not nav_res["pinned"]:
+                    note = f"The page is open but NOT pinned: {note}"
+                if note:
+                    nav_res["detail"] = f"{nav_res.get('detail', '')} ({note})".strip()
             return nav_res
 
         def _extract_site_match_terms(raw_url: str) -> list[str]:

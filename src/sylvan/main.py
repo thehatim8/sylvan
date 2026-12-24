@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import logging
 import os
 import sys
+import threading
 import traceback
 from dataclasses import replace
 from typing import Optional
@@ -542,6 +544,25 @@ def _acquire_single_instance_mutex() -> Optional[int]:
     return int(handle)
 
 
+EXIT_GRACE_S = 4.0
+
+
+def _exit_within(seconds: float, code: int = 0) -> None:
+    """End the process after ``seconds`` if the normal shutdown has not done so by then.
+
+    Closing the event loop waits, with no limit, for every cancelled network operation to report back. When one never does,
+    Sylvan stays alive without a window and, being the only copy allowed, stops the next one from starting.
+    """
+    def _force() -> None:
+        logging.getLogger("sylvan.live").warning("EXIT_FORCED: still closing after %.0fs; ending the process", seconds)
+        logging.shutdown()
+        os._exit(code)
+
+    timer = threading.Timer(seconds, _force)
+    timer.daemon = True  # never keeps a finished process alive
+    timer.start()
+
+
 def main() -> int:
     """Launch the Sylvan desktop application."""
     from sylvan.net import prefer_ipv4
@@ -563,7 +584,11 @@ def main() -> int:
     sylvan.start_hotkeys()
 
     with loop:
-        return loop.run_forever()
+        try:
+            return loop.run_forever()
+        finally:
+            sylvan.hud._settings.sync()
+            _exit_within(EXIT_GRACE_S)
 
 
 if __name__ == "__main__":
