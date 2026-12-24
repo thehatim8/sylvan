@@ -124,10 +124,11 @@ async def test_extension_bridge_roundtrip_and_actions_fallback_priority(monkeypa
             await asyncio.sleep(0.1)
 
     ext_task = asyncio.create_task(_fake_ext())
-    for _ in range(20):
+    for _ in range(500):  # a busy machine can need a while to connect
         if bridge.is_connected():
             break
         await asyncio.sleep(0.02)
+    assert bridge.is_connected()
 
     actions = WindowsActions(safety=SafetyPolicy(), config=SylvanConfig(api_key="dummy"))
     actions.extension_bridge = bridge

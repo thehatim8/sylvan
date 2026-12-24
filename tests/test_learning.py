@@ -10,6 +10,7 @@ import pytest
 
 from sylvan.agent.executor import TaskOrchestrator
 from sylvan.config import SylvanConfig
+from sylvan.memory.recent_work import RecentWork
 from sylvan.memory.skills import SkillMemory
 from sylvan.safety import SafetyPolicy
 from sylvan.windows.actions import WindowsActions
@@ -189,3 +190,14 @@ async def test_live_save_skill_requires_looking_first():
     client = SylvanLiveClient(config=SylvanConfig(api_key="dummy"), safety=SafetyPolicy(), audio=AudioEngine(), actions=actions)
     res = await client._dispatch_tool("save_skill", {"app": "Notepad", "action": "word wrap", "steps": ["View"]})
     assert res["status"] == "error" and "Check the result" in res["detail"]
+
+
+def test_two_requests_in_the_same_clock_tick_stay_separate(monkeypatch, tmp_path):
+    monkeypatch.setattr("sylvan.memory.recent_work.time.time", lambda: 1_800_000_000.0)
+    work, chart = RecentWork(), tmp_path / "chart.html"
+    work.begin_request("make a chart")
+    chart.write_text("v1", encoding="utf-8")
+    work.note_file(chart)
+    work.begin_request("make it more detailed")
+    assert work.earlier_version_of(tmp_path / "chart_detailed.html") == chart
+    assert work.made_for_something_earlier(chart) == "make a chart"

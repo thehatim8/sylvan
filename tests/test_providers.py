@@ -365,6 +365,7 @@ async def test_generate_records_timings(mock_http, monkeypatch, tmp_path):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     path = tmp_path / "t.jsonl"
     monkeypatch.setenv("SYLVAN_TIMINGS_PATH", str(path))
+    monkeypatch.setenv("SYLVAN_TIMINGS", "true")  # may be off in the environment running the tests
     mock_http([{"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}])
     await chat.generate(parse_model_spec("openai:gpt-5.1"), "hi")
     row = json.loads(path.read_text().splitlines()[-1])

@@ -84,7 +84,9 @@ class RecentWork:
 
     def begin_request(self, text: str) -> None:
         with self._lock:
-            self.request, self.request_id = " ".join(str(text).split())[:400], time.time()
+            # Always later than the last one: the Windows clock can read the same for 16 ms, and two requests sharing
+            # an id would count as one.
+            self.request, self.request_id = " ".join(str(text).split())[:400], max(time.time(), self.request_id + 1e-5)
             self._used_now.clear()
             self._read_now.clear()
             self.tasks.append({"t": self.request_id, "request": self.request, "result": ""})
